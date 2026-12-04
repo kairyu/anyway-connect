@@ -70,6 +70,7 @@ Layout, top to bottom:
    drawn rather than taken from SF Symbols, centred in the same 16pt box the
    symbols occupy, so the column keeps one geometry.
 2. **Profile** and, when connected, the **gateway host** it actually reached.
+   Then **Public IP** unless it is switched off — see [Public IP](#public-ip).
 3. **Stop Connecting** — only while a connect is in flight (hidden while
    disconnecting, which cannot be cancelled safely), and the only enabled row
    then. Without it a connect that never finished left no way out but quitting.
@@ -92,6 +93,39 @@ there is no checkmark column left to report state in.
 Endpoint rows are disabled while a connect is in flight. The parent of the "All
 endpoints" submenu is disabled too: left enabled it still opened, revealing a
 submenu where nothing could be clicked, which reads as the app ignoring you.
+
+### Public IP
+
+An informational row, e.g. `Public IP: 54.240.199.105 (SG)`. It reads
+`Public IP: checking…` until the first answer arrives and `Public IP: unavailable`
+when the lookup fails.
+
+The address comes from Cloudflare's trace page, `https://1.1.1.1/cdn-cgi/trace`,
+which is addressed by IP so it still answers when DNS is broken. Only its `ip=`
+and `loc=` lines are used. The request is HTTPS with normal certificate checks, on
+an ephemeral session with no cookies or cache, a 5-second timeout and a 4 KB cap
+on the response. The ip must be a valid IPv4 or IPv6 address, and the country is
+dropped unless it is two capital letters. The response body is never logged.
+
+When it looks:
+
+- once after a connect completes, and once after a disconnect completes;
+- when the menu opens, if there is no result yet or the last one is over 60
+  seconds old;
+- when the setting is switched on.
+
+It never looks on the 8-second status poll. At most one request is in flight, and
+an answer that arrives after a newer connect or disconnect has started is
+discarded, so the menu cannot show the previous network's address. If the poll
+notices the tunnel change by itself (a drop, say), the old address is cleared and
+the next menu open looks again.
+
+The address is the one Cloudflare sees. With split routing, destinations that
+bypass the tunnel go out directly and may see a different address.
+
+To turn it off, untick **Settings ▸ General ▸ Menu bar ▸ Show public IP in the
+menu** (`general.menubar.showPublicIP` in the config). Off removes the row and the
+app makes no requests to Cloudflare at all.
 
 ## When macOS hides the icon
 
@@ -133,7 +167,7 @@ Three panes: **General**, **Profiles**, **Logs**.
 | --- | --- |
 | Start up | "Launch AnywayConnect at login". Reads and writes `SMAppService.mainApp` directly rather than storing a bool, so it cannot disagree with the system. Awaiting approval counts as on, and says so in the tooltip. |
 | Active profile | |
-| Menu bar | "Show endpoint name in the menu bar" — the same value the menu's toggle writes. |
+| Menu bar | "Show endpoint name in the menu bar" — the same value the menu's toggle writes. "Show public IP in the menu", on by default. The "?" button beside it opens a popover (same text as its tooltip) saying it asks Cloudflare (1.1.1.1); see [Public IP](#public-ip). |
 | Auto-reconnect | Enable, plus max retries and delay in seconds. |
 | openconnect binary | Blank means automatic; the detected path is shown beneath. |
 | Authorization / Method | Which privileged backend to use. The daemon option is disabled, with an explanation, in a build that has no Developer ID. |

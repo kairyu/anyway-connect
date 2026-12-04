@@ -504,6 +504,9 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
     override var naturalWidth: CGFloat { 540 }
 
     private var showName: NSButton!
+    private var showPublicIP: NSButton!
+    private var publicIPHelp: NSButton!
+    private var publicIPPopover: NSPopover?
     private var launchAtLogin: NSButton!
     private var autoReconnect: NSButton!
     private var maxRetries: NSTextField!
@@ -535,6 +538,15 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         activeProfilePopup.widthAnchor.constraint(equalToConstant: 260).isActive = true
 
         showName = check("Show endpoint name in the menu bar", #selector(apply))
+        showPublicIP = check("Show public IP in the menu", #selector(apply))
+        // The explanation sits behind a "?" rather than inline, to keep the pane
+        // clean; the button's tooltip carries the same text for a quick look.
+        publicIPHelp = NSButton(title: "", target: self, action: #selector(showPublicIPHelp))
+        publicIPHelp.bezelStyle = .helpButton
+        publicIPHelp.controlSize = .small
+        publicIPHelp.toolTip = Self.publicIPExplanation
+        publicIPHelp.setAccessibilityLabel("About the public IP setting")
+        publicIPHelp.translatesAutoresizingMaskIntoConstraints = false
         // Deliberately NOT wired to apply(): launch-at-login is a system registration,
         // not a value in our config file. Its truth lives in SMAppService.mainApp,
         // which the user can change in System Settings without telling us, so a stored
@@ -612,6 +624,11 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         let installStatusRow = statusRow(installLight, installText,
                                         [helperInstallButton, helperRemoveButton])
         let authStatusRow = statusRow(approvalLight, approvalText, [helperApprovalButton])
+        // Centred rather than baseline-aligned: the help button has no text baseline.
+        let publicIPRow = NSStackView(views: [showPublicIP, publicIPHelp])
+        publicIPRow.orientation = .horizontal
+        publicIPRow.alignment = .centerY
+        publicIPRow.spacing = 4
 
         let rows: [[NSView]] = [
             // First row, where macOS apps conventionally put this. It sits above the
@@ -621,6 +638,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
             [formLabel("Start up:"), launchAtLogin],
             [formLabel("Active profile:"), activeProfilePopup],
             [formLabel("Menu bar:"), showName],
+            [NSGridCell.emptyContentView, publicIPRow],
             [formLabel("Auto-reconnect:"), autoReconnect],
             [formLabel("Max retries:"), hrow([maxRetries, label("Delay:"), retryDelay, label("seconds")])],
             [formLabel("openconnect binary:"), openconnectField],
@@ -714,6 +732,38 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         "Runs the tunnel as root through one sudo-approved script, with a rule "
         + "granting passwordless sudo for that script alone."
     private static let backendKey = "PrivilegedBackend"
+
+    // Says plainly that this is a request to a third party, since that is the
+    // whole reason it can be switched off.
+    static let publicIPExplanation =
+        "Asks Cloudflare (1.1.1.1) after each connect and disconnect, "
+        + "and when the menu opens if the last check is over a minute old. "
+        + "With split routing, bypassed destinations may see a different address. "
+        + "Turned off, the app makes no requests."
+
+    @objc private func showPublicIPHelp(_ sender: NSButton) {
+        if let p = publicIPPopover, p.isShown { p.close(); return }
+        let text = NSTextField(wrappingLabelWithString: Self.publicIPExplanation)
+        text.isSelectable = false
+        text.translatesAutoresizingMaskIntoConstraints = false
+        text.preferredMaxLayoutWidth = 300
+        text.widthAnchor.constraint(equalToConstant: 300).isActive = true
+        let container = NSView()
+        container.addSubview(text)
+        NSLayoutConstraint.activate([
+            text.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            text.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            text.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
+            text.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12),
+        ])
+        let vc = NSViewController()
+        vc.view = container
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = vc
+        publicIPPopover = popover
+        popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+    }
 
     /// Which backend the UI is operating on.
     ///
@@ -1204,7 +1254,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
     override var focusChain: [NSView] {
         // Order follows the visible layout, so tabbing goes down the pane rather than
         // jumping about — which is why launchAtLogin leads now that it is the top row.
-        [launchAtLogin, activeProfilePopup, showName, autoReconnect,
+        [launchAtLogin, activeProfilePopup, showName, showPublicIP, autoReconnect,
          maxRetries, retryDelay, openconnectField]
     }
 
@@ -1287,6 +1337,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         loading = true
         let c = ConfigStore.shared.config
         showName.state = c.general.menubar.showEndpointName ? .on : .off
+        showPublicIP.state = c.general.menubar.showPublicIP ? .on : .off
         autoReconnect.state = c.general.autoReconnect.enabled ? .on : .off
         maxRetries.stringValue = String(c.general.autoReconnect.maxRetries)
         retryDelay.stringValue = String(c.general.autoReconnect.retryDelaySeconds)
@@ -1302,6 +1353,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         guard !loading else { return }
         ConfigStore.shared.update { c in
             c.general.menubar.showEndpointName = (showName.state == .on)
+            c.general.menubar.showPublicIP = (showPublicIP.state == .on)
             c.general.autoReconnect.enabled = (autoReconnect.state == .on)
             c.general.autoReconnect.maxRetries = Int(maxRetries.stringValue) ?? 5
             c.general.autoReconnect.retryDelaySeconds = Int(retryDelay.stringValue) ?? 5

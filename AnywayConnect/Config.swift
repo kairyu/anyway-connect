@@ -111,11 +111,15 @@ struct AutoReconnect: Codable {
 
 struct MenubarSettings: Codable {
     var showEndpointName: Bool = true
+    /// Show the public IP in the menu. Looking it up sends a request to Cloudflare
+    /// (1.1.1.1); off means the row is gone and no request is ever made.
+    var showPublicIP: Bool = true
 
     init() {}
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         showEndpointName = try c.decodeIfPresent(Bool.self, forKey: .showEndpointName) ?? true
+        showPublicIP = try c.decodeIfPresent(Bool.self, forKey: .showPublicIP) ?? true
     }
 }
 

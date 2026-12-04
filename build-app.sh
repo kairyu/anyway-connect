@@ -187,6 +187,7 @@ echo "  compiling $BIN"
     "$SRC_DIR/PrivilegedInstaller.swift" \
     "$SRC_DIR/VPNRunner.swift" \
     "$SRC_DIR/AppIcon.swift" \
+    "$SRC_DIR/PublicIP.swift" \
     "$SRC_DIR/AppDelegate.swift" \
     "$SRC_DIR/SettingsWindow.swift" \
     "$SRC_DIR/main.swift"

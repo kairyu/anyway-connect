@@ -17,6 +17,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var userInitiatedDisconnect = false
     private var busyWatchdog: Timer?
 
+    /// The "Public IP" row. Created at launch, not lazily, so its idea of whether the
+    /// setting is on starts from the config as loaded rather than from whenever the
+    /// menu was first built.
+    var publicIP: PublicIPMonitor!
+    /// Finds the row in a menu that is already open, so a lookup landing while the
+    /// user is looking at it updates in place.
+    private static let publicIPTag = 0x1919
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
 
@@ -45,6 +53,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.applicationIconImage = AppIcon.standard
 
         resolveWrapperPaths()
+        publicIP = PublicIPMonitor(isEnabled: { ConfigStore.shared.config.general.menubar.showPublicIP })
+        publicIP.onChange = { [weak self] in self?.publicIPDidChange() }
+        // Settings writes the checkbox through ConfigStore; listening here catches the
+        // change wherever it came from, so switching on looks up straight away and
+        // either way adds or removes the row without waiting for the poll.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(configDidChange),
+            name: ConfigStore.didChangeNotification, object: nil)
         discardOffScreenStatusItemPosition()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         // The whole UI is this one icon: if it never becomes visible the app is running
@@ -285,6 +301,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func showSettingsOnRelaunch() {
         openSettings()
+    }
+
+    @objc private func configDidChange() {
+        if publicIP.syncSetting() { rebuildMenu() }
+    }
+
+    /// A lookup landed. Retitle the row in the menu that is already attached — it may
+    /// be open on screen — instead of swapping in a new menu underneath the user.
+    private func publicIPDidChange() {
+        statusItem.menu?.item(withTag: Self.publicIPTag)?.title = publicIP.title
+        if dockFallbackEngaged { installFallbackMainMenu() }
     }
 
     /// Flip the menu-bar name preference from the menu itself.
@@ -557,6 +584,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if case .connected = state, case .disconnected = newState, !busy, !userInitiatedDisconnect {
             handleUnexpectedDisconnect()
         }
+        // The address shown belonged to the old state. Forgotten, not re-fetched: this
+        // poll must never send a request, so the next menu open does the lookup.
+        if newState != state { publicIP.forget() }
         state = newState
         if case let .connected(key, _) = newState { lastEndpointKey = key; reconnectAttempts = 0 }
         updateButton(); rebuildMenu()
@@ -601,6 +631,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // whole switch rather than only once the connect phase starts.
         connectingKey = key
         busy = true; updateButton(); rebuildMenu()
+        // No lookup between the halves: the connect below starts at once and would
+        // discard it. One happens when the connect completes.
+        publicIP.networkChanging()
         // The hang this half can suffer is a teardown that never completes, so it is
         // guarded on the disconnect bound. `startConnect(key)` below re-arms on the
         // connect bound for the second half.
@@ -716,6 +749,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let profile = ConfigStore.shared.activeProfile else { notify("No active profile"); return }
         connectingKey = key
         busy = true; updateButton(); rebuildMenu()
+        publicIP.networkChanging()
         startBusyWatchdog(.connect)
         notify("Connecting to \(labelFor(key))… complete SSO in the browser.")
         VPNRunner.shared.connect(profile: profile, endpointKey: key, force: true) { [weak self] result in
@@ -726,6 +760,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.notify(result.ok ? "Connected: \(self.labelFor(key))"
                                   : "Connect failed: \(result.message)")
             self.refresh()
+            // After refresh(), so the lookup starts from the state just observed. Also
+            // on failure: a failed connect can still have touched the routes.
+            self.publicIP.networkChanged()
             // A notification is fine for most failures, but a rejected auth group
             // has a specific, known remedy — so ask instead of leaving the user to
             // guess from a one-line message.
@@ -781,9 +818,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // ONLY thing standing between a lost completion and a menu bar that never
         // recovers short of quitting the app.
         startBusyWatchdog(.disconnect)
+        publicIP.networkChanging()
         VPNRunner.shared.disconnect { [weak self] in
             self?.stopBusyWatchdog()
             self?.busy = false; self?.notify("Disconnected"); self?.refresh()
+            self?.publicIP.networkChanged()
         }
     }
 
@@ -890,6 +929,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // already sets the left edge, and hand-made indents fought it.
         if let p = profile { addDisabled(menu, "Profile: \(p.name)", sym("folder")) }
         if case let .connected(_, host) = state { addDisabled(menu, host, sym("network")) }
+        // Building the menu only reads the last result. Lookups are started by
+        // menuWillOpen(_:) and by connect/disconnect completing, never from here,
+        // because this runs on every 8s status poll.
+        if publicIP.isShown {
+            addDisabled(menu, publicIP.title, sym("globe")).tag = Self.publicIPTag
+        }
+        // Set on every menu this builds, the Dock fallback's included, so a stale
+        // address is looked up again whichever route the menu was opened from.
+        menu.delegate = self
 
         // While a CONNECT is in flight this is the only action that can still change
         // the connection — every other row that touches the connection is disabled on
@@ -1169,11 +1217,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // every row this menu can emit reserves the column — including a row passed nil
     // deliberately, and a row whose `sym(_:)` came back nil because the symbol is not on
     // this OS. One left edge per menu, in every state.
-    private func addDisabled(_ menu: NSMenu, _ title: String, _ image: NSImage?) {
+    @discardableResult
+    private func addDisabled(_ menu: NSMenu, _ title: String, _ image: NSImage?) -> NSMenuItem {
         let i = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         i.isEnabled = false
         i.image = image ?? Self.blankMark
         menu.addItem(i)
+        return i
     }
     private func item(_ title: String, _ action: Selector, _ key: String,
                       _ image: NSImage?) -> NSMenuItem {
@@ -1186,5 +1236,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func notify(_ text: String) {
         let n = NSUserNotification(); n.title = "AnywayConnect"; n.informativeText = text
         NSUserNotificationCenter.default.deliver(n)
+    }
+}
+
+extension AppDelegate: NSMenuDelegate {
+    /// The one place opening the menu can cause a lookup, and only for a result over
+    /// a minute old (or none at all). The submenus have no delegate, so only the top
+    /// level gets here.
+    func menuWillOpen(_ menu: NSMenu) {
+        publicIP.menuWillOpen()
     }
 }

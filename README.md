@@ -13,6 +13,10 @@ The name is a wink at Cisco AnyConnect: it connects *anyway*, on your terms.
   tunnel is up, and no Dock icon in normal use.
 - One menu for everything — connect, switch endpoint, disconnect — with the
   endpoint you're on ticked and a coloured status dot.
+- Your public IP and country in the menu, looked up from Cloudflare
+  (`https://1.1.1.1/cdn-cgi/trace`). That is a request to a third party, so it
+  can be switched off under **Settings ▸ General ▸ Menu bar**; off means no
+  requests at all. See [Public IP](docs/FEATURES.md#public-ip).
 - A Settings window for profiles, endpoints, LAN bypass, auto-reconnect, launch
   at login, and installing the privileged helper.
 - Reconnects by itself if the tunnel drops.

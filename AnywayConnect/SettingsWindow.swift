@@ -508,6 +508,13 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
     private var publicIPHelp: NSButton!
     private var publicIPPopover: NSPopover?
     private var launchAtLogin: NSButton!
+    private var checkUpdates: NSButton!
+    private var updatesHelp: NSButton!
+    private var updatesPopover: NSPopover?
+    private var updatesHelpText = GeneralPane.updatesExplanation
+    /// Set by AppDelegate.openSettings() before the first reload. A protocol rather
+    /// than AppUpdater, so a harness can show this pane without starting Sparkle.
+    var updater: UpdaterControlling?
     private var autoReconnect: NSButton!
     private var maxRetries: NSTextField!
     private var retryDelay: NSTextField!
@@ -553,6 +560,15 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         // bool would be free to disagree with reality — the same class of bug that had
         // the privileged daemon reporting healthy while macOS had switched it off.
         launchAtLogin = check("Launch AnywayConnect at login", #selector(toggleLaunchAtLogin))
+        // Not wired to apply() either: this is Sparkle's own setting, kept in its
+        // defaults, and Sparkle's documentation asks apps not to shadow it.
+        checkUpdates = check("Check for updates automatically", #selector(toggleAutomaticUpdateChecks))
+        updatesHelp = NSButton(title: "", target: self, action: #selector(showUpdatesHelp))
+        updatesHelp.bezelStyle = .helpButton
+        updatesHelp.controlSize = .small
+        updatesHelp.toolTip = updatesHelpText
+        updatesHelp.setAccessibilityLabel("About update checks")
+        updatesHelp.translatesAutoresizingMaskIntoConstraints = false
         autoReconnect = check("Reconnect automatically if the tunnel drops", #selector(apply))
         maxRetries = field(width: 52, id: "maxRetries", delegate: self)
         retryDelay = field(width: 52, id: "retryDelay", delegate: self)
@@ -629,6 +645,10 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         publicIPRow.orientation = .horizontal
         publicIPRow.alignment = .centerY
         publicIPRow.spacing = 4
+        let updatesRow = NSStackView(views: [checkUpdates, updatesHelp])
+        updatesRow.orientation = .horizontal
+        updatesRow.alignment = .centerY
+        updatesRow.spacing = 4
 
         let rows: [[NSView]] = [
             // First row, where macOS apps conventionally put this. It sits above the
@@ -636,6 +656,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
             // preference — the convention is what people look for, and being findable
             // matters more here than the tidiness of that boundary.
             [formLabel("Start up:"), launchAtLogin],
+            [formLabel("Updates:"), updatesRow],
             [formLabel("Active profile:"), activeProfilePopup],
             [formLabel("Menu bar:"), showName],
             [NSGridCell.emptyContentView, publicIPRow],
@@ -741,9 +762,24 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         + "With split routing, bypassed destinations may see a different address. "
         + "Turned off, the app makes no requests."
 
+    static let updatesExplanation =
+        "Once a day AnywayConnect asks github.com/kairyu/anyway-connect whether a newer "
+        + "release exists. It never installs anything without asking you first. "
+        + "Turned off, it makes no update requests; Check for Updates… in the menu still works."
+
     @objc private func showPublicIPHelp(_ sender: NSButton) {
-        if let p = publicIPPopover, p.isShown { p.close(); return }
-        let text = NSTextField(wrappingLabelWithString: Self.publicIPExplanation)
+        showHelp(Self.publicIPExplanation, from: sender, store: &publicIPPopover)
+    }
+
+    @objc private func showUpdatesHelp(_ sender: NSButton) {
+        showHelp(updatesHelpText, from: sender, store: &updatesPopover)
+    }
+
+    /// The "?" popover, shared by every help button in the pane. A second click on the
+    /// same button closes it.
+    private func showHelp(_ message: String, from sender: NSButton, store: inout NSPopover?) {
+        if let p = store, p.isShown { p.close(); return }
+        let text = NSTextField(wrappingLabelWithString: message)
         text.isSelectable = false
         text.translatesAutoresizingMaskIntoConstraints = false
         text.preferredMaxLayoutWidth = 300
@@ -761,7 +797,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         let popover = NSPopover()
         popover.behavior = .transient
         popover.contentViewController = vc
-        publicIPPopover = popover
+        store = popover
         popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
     }
 
@@ -1164,15 +1200,8 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         // daemon at all. Never give up a good registration we didn't need to replace.
         let daemonAlreadyCurrent = PrivilegedClient.shared.isUsable()
         runPrivileged("Couldn't install the privileged daemon") {
-            if needsSupportFiles {
-                try PrivilegedInstaller.install(.daemon)
-            }
-            // Replacing a stale daemon means tearing the old registration down and
-            // putting it back — and waiting for launchd in between, which is what
-            // reregister() exists to do.
-            if !daemonAlreadyCurrent {
-                try PrivilegedClient.shared.reregister()
-            }
+            try PrivilegedInstaller.refreshDaemonBackend(needsSupportFiles: needsSupportFiles,
+                                                         daemonAlreadyCurrent: daemonAlreadyCurrent)
         }
     }
 
@@ -1251,10 +1280,35 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         SMAppService.openSystemSettingsLoginItems()
     }
 
+    /// Sparkle's setting is the source of truth, so read it back after writing it.
+    @objc private func toggleAutomaticUpdateChecks() {
+        updater?.automaticallyChecksForUpdates = (checkUpdates.state == .on)
+        reloadUpdateSettings()
+    }
+
+    /// Show the updater's state. Internal so a harness can call it without `reload()`,
+    /// which reads the config and polls the real helper.
+    ///
+    /// In a build that does not update, the checkbox is disabled and the "?" says why,
+    /// rather than the row being missing: the reason is a property of the build.
+    func reloadUpdateSettings() {
+        guard checkUpdates != nil else { return }
+        let decision = updater?.decision ?? .disabled("Updates are not available in this build.")
+        let enabled = decision == .enabled
+        checkUpdates.isEnabled = enabled
+        checkUpdates.state = enabled && (updater?.automaticallyChecksForUpdates ?? false) ? .on : .off
+        if case .disabled(let reason) = decision {
+            updatesHelpText = Self.updatesExplanation + "\n\n" + reason
+        } else {
+            updatesHelpText = Self.updatesExplanation
+        }
+        updatesHelp.toolTip = updatesHelpText
+    }
+
     override var focusChain: [NSView] {
         // Order follows the visible layout, so tabbing goes down the pane rather than
         // jumping about — which is why launchAtLogin leads now that it is the top row.
-        [launchAtLogin, activeProfilePopup, showName, showPublicIP, autoReconnect,
+        [launchAtLogin, checkUpdates, activeProfilePopup, showName, showPublicIP, autoReconnect,
          maxRetries, retryDelay, openconnectField]
     }
 
@@ -1345,6 +1399,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         detectedLabel.stringValue = "Detected: \(VPNRunner.shared.openconnectPath())"
         loading = false
         reloadProfileList()
+        reloadUpdateSettings()
         startHelperPolling()
     }
 

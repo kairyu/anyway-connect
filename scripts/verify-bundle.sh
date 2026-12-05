@@ -159,6 +159,128 @@ for s in route-wrapper.sh open-browser.sh anyway-root-helper.sh; do
         || bad "missing or non-executable: Resources/$s"
 done
 
+# --- Sparkle ----------------------------------------------------------------
+# The updater installs code on the user's machine, so how it is embedded, signed and
+# configured is asserted here rather than trusted to the build. The pinned version and
+# the key check come from scripts/sparkle.sh, next to this script, so there is one
+# definition of each.
+. "$(cd "$(dirname "$0")" && pwd)/sparkle.sh"
+
+FW="$APP/Contents/Frameworks/Sparkle.framework"
+if [ -d "$FW" ]; then
+    ok "Sparkle.framework embedded in Contents/Frameworks"
+    current=$(readlink "$FW/Versions/Current" 2>/dev/null)
+    [ "$current" = "B" ] && ok "Sparkle.framework Versions/Current -> B" \
+        || bad "Sparkle.framework Versions/Current is '${current:-missing}', expected B"
+    for p in Sparkle Autoupdate Updater.app; do
+        [ -e "$FW/Versions/B/$p" ] && ok "Sparkle.framework has Versions/B/$p" \
+            || bad "Sparkle.framework has no Versions/B/$p"
+    done
+    # A non-sandboxed app must not ship Sparkle's XPC services (Sparkle's sandboxing
+    # guide), and nothing here enables them.
+    xpc=$(find "$FW" \( -name XPCServices -o -name '*.xpc' \) 2>/dev/null | head -n 1)
+    [ -z "$xpc" ] && ok "no XPC services in Sparkle.framework" \
+        || bad "Sparkle.framework still contains ${xpc#$APP/}"
+    fwv=$(plist "$FW/Versions/B/Resources/Info.plist" CFBundleShortVersionString)
+    [ "$fwv" = "$SPARKLE_VERSION" ] && ok "Sparkle.framework is the pinned $SPARKLE_VERSION" \
+        || bad "Sparkle.framework is version '${fwv:-unknown}', the pin is $SPARKLE_VERSION"
+else
+    bad "no Sparkle.framework in Contents/Frameworks"
+fi
+
+EXE="$APP/Contents/MacOS/$(plist "$INFO" CFBundleExecutable)"
+if [ -f "$EXE" ]; then
+    otool -L "$EXE" 2>/dev/null | grep -q '^[[:space:]]*@rpath/Sparkle\.framework/Versions/B/Sparkle ' \
+        && ok "app links @rpath/Sparkle.framework/Versions/B/Sparkle" \
+        || bad "app does not link @rpath/Sparkle.framework/Versions/B/Sparkle"
+    otool -l "$EXE" 2>/dev/null |
+        awk '/cmd LC_RPATH/ { r = 1; next } r && $1 == "path" { print $2; r = 0 }' |
+        grep -qx '@executable_path/../Frameworks' \
+        && ok "app has LC_RPATH @executable_path/../Frameworks" \
+        || bad "app has no LC_RPATH @executable_path/../Frameworks"
+else
+    bad "no app executable at ${EXE#$APP/}"
+fi
+
+# Library validation lets the app load only code signed by its own team, so every
+# piece of Sparkle must carry the app's Team ID, and hardened runtime, which
+# notarization requires of nested code as well.
+team() { codesign -dv --verbose=4 "$1" 2>&1 | sed -n 's/^TeamIdentifier=//p' | head -n 1; }
+APP_TEAM=$(team "$APP")
+for c in "$FW" "$FW/Versions/B/Autoupdate" "$FW/Versions/B/Updater.app"; do
+    [ -e "$c" ] || continue
+    name=${c#$APP/}
+    codesign --verify --strict "$c" >/dev/null 2>&1 && ok "signature verifies (--strict) on $name" \
+        || bad "codesign --verify --strict failed on $name"
+    codesign -dv --verbose=4 "$c" 2>&1 | grep -q "flags=.*runtime" \
+        && ok "hardened runtime on $name" || bad "no hardened runtime on $name"
+    t=$(team "$c")
+    if [ -z "$t" ] || [ "$t" != "$APP_TEAM" ]; then
+        bad "$name has Team ID '${t:-unknown}', the app has '${APP_TEAM:-unknown}'"
+    elif [ "$t" = "not set" ]; then
+        info "$name and the app are both ad-hoc signed (no Team ID)"
+    else
+        ok "$name has the app's Team ID ($t)"
+    fi
+done
+
+# The ad-hoc build's library-validation exception must never reach a build signed
+# with a real certificate: there it would let the app load code from any team.
+APP_AUTH=$(codesign -dv --verbose=4 "$APP" 2>&1 | sed -n 's/^Authority=//p' | head -n 1)
+if codesign -d --entitlements - --xml "$APP" 2>/dev/null |
+        grep -q 'com.apple.security.cs.disable-library-validation'; then
+    dlv=yes
+else
+    dlv=no
+fi
+if [ -n "$APP_AUTH" ]; then
+    [ "$dlv" = "no" ] && ok "no disable-library-validation entitlement (signed by $APP_AUTH)" \
+        || bad "app signed by $APP_AUTH carries com.apple.security.cs.disable-library-validation"
+elif [ "$dlv" = "yes" ]; then
+    info "ad-hoc build: library validation disabled so it can load its ad-hoc Sparkle"
+else
+    info "ad-hoc build without disable-library-validation: it would abort when it loads Sparkle"
+fi
+
+# Updater configuration. Checks on, never installing without asking, the archive
+# validated before extraction and the feed itself signed, over https only.
+feed=$(plist "$INFO" SUFeedURL)
+case "$feed" in
+    https://*) ok "SUFeedURL is https: $feed" ;;
+    "") bad "Info.plist has no SUFeedURL" ;;
+    *) bad "SUFeedURL is not https: $feed" ;;
+esac
+pubkey=$(plist "$INFO" SUPublicEDKey)
+[ -n "$pubkey" ] && ok "SUPublicEDKey present" || bad "Info.plist has no SUPublicEDKey"
+for kv in SUEnableAutomaticChecks=true SUAllowsAutomaticUpdates=false \
+          SUAutomaticallyUpdate=false SUVerifyUpdateBeforeExtraction=true \
+          SURequireSignedFeed=true; do
+    k=${kv%%=*}
+    want=${kv#*=}
+    got=$(plist "$INFO" "$k")
+    [ "$got" = "$want" ] && ok "$k is $want" || bad "$k is '${got:-missing}', expected $want"
+done
+# Sparkle's XPC services are for sandboxed apps, and App Transport Security exceptions
+# (plain-http feeds) belong only in the local end-to-end test host.
+for k in SUEnableInstallerLauncherService SUEnableDownloaderService NSAppTransportSecurity; do
+    [ -z "$(plist "$INFO" "$k")" ] && ok "$k absent" || bad "Info.plist sets $k"
+done
+
+# What only a release must satisfy: release.yml sets EXPECT_UPDATES=true for final
+# tags, so a final version cannot ship with updates switched off by a placeholder key
+# or a version the app would read as a development build.
+if [ "${EXPECT_UPDATES:-}" = "true" ]; then
+    sparkle_key_is_real "$pubkey" && ok "SUPublicEDKey is a 32-byte EdDSA public key" \
+        || bad "SUPublicEDKey is not a real EdDSA public key ('$pubkey'); see $SPARKLE_KEY_FILE"
+    sparkle_version_is_release "$BUILDV" && ok "build version $BUILDV is a release version" \
+        || bad "build version '$BUILDV' is not plain dotted integers above zero, so the app would not update"
+else
+    sparkle_key_is_real "$pubkey" && info "SUPublicEDKey is a real EdDSA public key" \
+        || info "SUPublicEDKey is a placeholder: updates are off in this build"
+    sparkle_version_is_release "$BUILDV" && info "build version $BUILDV is a release version" \
+        || info "build version $BUILDV is not a release: updates are off in this build"
+fi
+
 # --- Signature --------------------------------------------------------------
 if codesign --verify --deep --strict "$APP" >/dev/null 2>&1; then
     ok "signature verifies (--deep --strict)"

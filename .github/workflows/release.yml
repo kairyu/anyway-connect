@@ -14,12 +14,17 @@ name: Release
 # release-candidate path lives in ci.yml for exactly that reason: it runs where the
 # pull-request build already runs, and it never comes near this file's tap job.
 #
-# Two jobs rather than one, because the tap push has to wait for a person and a *step*
-# cannot be gated on one. GitHub's only manual gate is an environment protection rule,
-# and an environment attaches to a job. So `release` builds, notarizes and publishes
-# with no interruption, and `publish-tap` — which does nothing but copy one text file
-# into kairyu/homebrew-tap — sits behind the `homebrew-tap` environment and its required
-# reviewer.
+# Two jobs rather than one, because what reaches users has to wait for a person and a
+# *step* cannot be gated on one. GitHub's only manual gate is an environment protection
+# rule, and an environment attaches to a job. So `release` builds, notarizes and
+# publishes a final version as a GitHub *prerelease* with no interruption, and
+# `publish-tap` sits behind the `homebrew-tap` environment and its required reviewer.
+# Only after the approval does it sign and attach the Sparkle appcast, make the release
+# Latest (which is what moves every installed copy's update feed,
+# …/releases/latest/download/appcast.xml, to it), and copy the cask into
+# kairyu/homebrew-tap. Until then Latest stays on the previous release, whose own
+# appcast offers the previous version, so the feed never 404s, and a rejected approval
+# leaves a prerelease that reached nobody through either channel.
 #
 # A hyphen in the tag means SemVer pre-release, and it is still what keeps a prerelease
 # out of the tap here: `v1.0.1-rc.1` is built, notarized, Gatekeeper-checked and
@@ -39,6 +44,18 @@ name: Release
 #   APPLE_API_KEY_ID        its Key ID
 #   APPLE_API_ISSUER_ID     the issuer UUID from App Store Connect
 #   HOMEBREW_TAP_DEPLOY_KEY SSH private key of a write-enabled deploy key on the tap
+#
+# In-app updates (see docs/FEATURES.md#in-app-updates):
+#
+#   SPARKLE_ED_PRIVATE_KEY      secret: base64 of the 32-byte Ed25519 seed whose public
+#                               key is in config/sparkle-public-ed-key.txt. Stored as an
+#                               environment secret of `homebrew-tap`, so GitHub releases
+#                               it only after the approval; a repository secret of the
+#                               same name works too, with no change here. Referenced in
+#                               exactly one step: publish-tap's "Sign and publish the
+#                               appcast".
+#   SPARKLE_SIGNING_CONFIGURED  repository *variable*, set to `true` once that secret is
+#                               stored. The gate refuses a final release without it.
 #
 # The signing identity itself is not a secret: build-app.sh finds it in the keychain.
 # The keychain password is generated per run rather than stored, since it protects
@@ -86,6 +103,7 @@ jobs:
       release: ${{ steps.decide.outputs.release }}
       tag: ${{ steps.decide.outputs.tag }}              # WITH the leading v
       create_tag: ${{ steps.decide.outputs.create_tag }}
+      prev_tag: ${{ steps.prev.outputs.prev_tag }}      # current Latest, for release notes
     steps:
       # fetch-depth: 0, not 2 and not 1. The base of a push to main is
       # github.event.before — main's tip BEFORE this push — which sits at depth 2 for a
@@ -136,7 +154,7 @@ jobs:
           # summary step never runs.
           already_released() {
             # shellcheck disable=SC2016
-            printf '## Release `%s`\n\n**Nothing to do — already released.** This tag already has a release, so this run rebuilt nothing and published nothing. To retry only the tap push, re-run the `publish-tap` job from the original run.\n' \
+            printf '## Release `%s`\n\n**Nothing to do — already released.** This tag already has a release, so this run rebuilt nothing and published nothing. To publish the appcast and the Homebrew tap, re-run the `publish-tap` job from the original run.\n' \
               "$1" >> "$GITHUB_STEP_SUMMARY"
           }
 
@@ -162,7 +180,7 @@ jobs:
             # `gh release create` — twenty minutes to reach a failure this answers in two
             # seconds.
             if gh release view "$TAG" >/dev/null 2>&1; then
-              echo "::notice title=Already released::$TAG already has a release. Nothing to do — this is a re-run. To retry only the tap push, re-run the publish-tap job from the original run."
+              echo "::notice title=Already released::$TAG already has a release. Nothing to do — this is a re-run. To publish the appcast and the Homebrew tap, re-run the publish-tap job from the original run."
               already_released "$TAG"
               exit 0
             fi
@@ -244,13 +262,65 @@ jobs:
             # tag. Do not try to create it again.
             CREATE=no
             if gh release view "$TAG" >/dev/null 2>&1; then
-              echo "::notice title=Already released::$TAG exists at this commit and already has a release. Nothing to do. To retry only the tap push, re-run the publish-tap job from that run."
+              echo "::notice title=Already released::$TAG exists at this commit and already has a release. Nothing to do. To publish the appcast and the Homebrew tap, re-run the publish-tap job from the original run."
               already_released "$TAG"
               exit 0
             fi
             echo "$TAG exists at this commit but has no release — an earlier attempt stopped partway; continuing"
           fi
           { echo "release=yes"; echo "tag=$TAG"; echo "create_tag=$CREATE"; } >> "$GITHUB_OUTPUT"
+
+      # A final release that could never update itself is refused here, before any tag,
+      # notarization or release exists. Reads a repository VARIABLE, never the secret:
+      # naming secrets.SPARKLE_ED_PRIVATE_KEY in this job, even only to test it for
+      # emptiness, would have GitHub deliver its value to this unapproved runner on every
+      # push to main. The variable is the owner's assertion; the hard check that the
+      # secret exists and matches the app's public key runs after the approval, in
+      # publish-tap. A hyphenated tag passes: prereleases never update.
+      - name: Require Sparkle signing keys
+        if: steps.decide.outputs.release == 'yes'
+        env:
+          TAG: ${{ steps.decide.outputs.tag }}
+          SPARKLE_SIGNING_CONFIGURED: ${{ vars.SPARKLE_SIGNING_CONFIGURED }}
+        run: sh scripts/require-sparkle-keys.sh "$TAG"
+
+      # The release notes' start tag, made explicit. A final version is created as a
+      # prerelease now, and GitHub's default start point is its own heuristic rather
+      # than "the current Latest" (it can pick an older tag, or this version's own rc),
+      # so the gate records the current Latest and the release job passes it to
+      # --notes-start-tag. Latest cannot move between here and there: only publish-tap
+      # moves it, after this run's approval, and `concurrency` serialises runs.
+      #
+      # A 404 means there is no Latest release yet, which is not an error. Any other
+      # failure is fatal here, where it costs seconds, rather than after notarization.
+      # A Latest release is never a prerelease, so a value that is not v<dotted
+      # integers> means something is wrong.
+      - name: Find the previous release
+        id: prev
+        if: steps.decide.outputs.release == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          ERR="$RUNNER_TEMP/prev-release.err"
+          if PREV=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>"$ERR"); then
+            :
+          elif grep -q 'HTTP 404' "$ERR"; then
+            PREV=
+          else
+            cat "$ERR" >&2
+            echo "::error title=Release refused::could not read the current Latest release of $GITHUB_REPOSITORY, which the release notes start from. Nothing was tagged or published; re-run."
+            exit 1
+          fi
+          if [ -n "$PREV" ]; then
+            case "${PREV#v}" in
+              "$PREV" | '' | *[!0-9.]* | .* | *. | *..*)
+                echo "::error title=Release refused::the current Latest release has the tag '$PREV', which is not v<dotted integers>. Nothing was tagged or published."
+                exit 1 ;;
+            esac
+          fi
+          echo "previous release: ${PREV:-none}"
+          echo "prev_tag=$PREV" >> "$GITHUB_OUTPUT"
 
   release:
     needs: gate
@@ -338,9 +408,13 @@ jobs:
 
       # EXPECT_VERSION makes verify-bundle assert the bundle really carries the tag's
       # version, so a release can never ship a bundle that disagrees with its own name.
+      # EXPECT_UPDATES, for a final tag, makes it assert the bundle can update itself:
+      # a real SUPublicEDKey and a plain release version. A hand-pushed rc is "false",
+      # since prereleases never update.
       - name: Verify bundle invariants
         env:
           EXPECT_VERSION: ${{ needs.gate.outputs.tag }}
+          EXPECT_UPDATES: ${{ !contains(needs.gate.outputs.tag, '-') }}
         run: sh scripts/verify-bundle.sh AnywayConnect.app
 
       - name: Test connect flow
@@ -455,6 +529,8 @@ jobs:
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
+          # The Latest release when the gate ran; empty when there is none yet.
+          PREV_TAG: ${{ needs.gate.outputs.prev_tag }}
         run: |
           set -eu
           ZIP="AnywayConnect-${TAG}.zip"
@@ -474,25 +550,30 @@ jobs:
           echo "ZIP=$ZIP" >> "$GITHUB_ENV"
 
           if [ "${NOTARIZED:-false}" = "true" ]; then
-            # A hyphen in the tag means SemVer pre-release, and that is flagged here even
-            # though the build is fully notarized and installable — because Homebrew's
-            # :github_latest livecheck ignores prereleases, which is what stops a release
-            # candidate becoming the version a cask resolves to. publish-tap refuses
-            # hyphenated tags for the same reason, from the other direction.
-            case "$TAG" in
-              *-*) PRERELEASE=yes ;;
-              *)   PRERELEASE= ;;
-            esac
-            # --verify-tag is new, and it is a guard rather than a rename: the tag has
-            # already been created by the step above, and without this a failed tag push
-            # would let gh quietly create a lightweight tag at the DEFAULT BRANCH TIP
-            # instead — which on a main push happens to be the right commit by luck, and
-            # on nothing else.
+            # Always a prerelease at this point, final versions included. GitHub marks a
+            # non-prerelease Latest the moment it is created, and Latest is what every
+            # installed copy's update feed (…/releases/latest/download/appcast.xml)
+            # follows, so creating it as a full release here would point that feed at a
+            # release with no appcast until the approval, and forever if the approval
+            # were rejected. publish-tap promotes a final version after the approval,
+            # together with its signed appcast and the tap. An rc stays a prerelease
+            # forever: Homebrew's :github_latest livecheck and the feed both ignore it,
+            # and publish-tap refuses hyphenated tags.
+            #
+            # --notes-start-tag is the Latest release the gate recorded, so the notes
+            # cover exactly what changed since the release users have now, rather than
+            # whatever start point GitHub would guess for a prerelease.
+            #
+            # --verify-tag is a guard rather than a rename: the tag has already been
+            # created by the step above, and without this a failed tag push would let gh
+            # quietly create a lightweight tag at the DEFAULT BRANCH TIP instead — which
+            # on a main push happens to be the right commit by luck, and on nothing else.
             gh release create "$TAG" "$ZIP" "$ZIP.sha256" \
               --title "$TAG" \
               --generate-notes \
+              ${PREV_TAG:+--notes-start-tag "$PREV_TAG"} \
               --verify-tag \
-              ${PRERELEASE:+--prerelease}
+              --prerelease
             exit 0
           fi
 
@@ -565,8 +646,7 @@ jobs:
       # nothing to view.
       #
       # Writing to $GITHUB_STEP_SUMMARY is a file write on the runner and needs no token
-      # scope, which is what lets publish-tap report below while keeping
-      # `permissions: contents: read`.
+      # scope; publish-tap reports below the same way.
       - name: Run summary
         if: always()
         env:
@@ -589,7 +669,13 @@ jobs:
               printf ':rotating_light: This run did not reach packaging. **No release was created.**\n\n'
             else
               URL=$(gh release view "$TAG" --json url --jq .url 2>/dev/null || echo '(not created)')
-              case "$TAG" in *-*) PRE=yes ;; *) PRE=no ;; esac
+              # Every release is created as a prerelease. Only a notarized final
+              # version is promoted, by publish-tap, after the approval.
+              PRE=yes
+              case "$TAG" in
+                *-*) ;;
+                *) if [ "${NOTARIZED:-false}" = true ]; then PRE='yes, until the homebrew-tap approval'; fi ;;
+              esac
               ASSETS="\`$ZIP\`, \`$ZIP.sha256\`"
               # An explicit `if` rather than `[ … ] && ASSETS=…`: under `set -e` a failing
               # test at the end of an `&&` list is a command with status 1 and would abort
@@ -614,23 +700,25 @@ jobs:
             else
               case "$TAG" in
                 *-*) printf '**Homebrew tap: will not be updated.** `%s` is a prerelease — skipped by design, and no approval is requested.\n' "$TAG" ;;
-                *)   printf '**Homebrew tap: awaiting approval.** `publish-tap` is waiting on a required reviewer. Approve it on [the run page](%s); nothing reaches `kairyu/homebrew-tap` until you do.\n' "$RUN_URL"
+                *)   printf '**Homebrew tap and in-app updates: awaiting approval.** `publish-tap` will publish the signed appcast, make this release Latest, and push the tap. Nothing reaches users through either channel until you approve. Approve it on [the run page](%s).\n' "$RUN_URL"
                      # The terminal case, which nothing else would ever contradict:
                      # publish-tap writes its own summary line when it runs, but a REJECTED
                      # or expired deployment never runs it, so this line would otherwise
                      # stand as the last word on a run where nothing happened.
-                     printf '\nIf this summary still says *awaiting approval* and the run has finished, the deployment was rejected or it expired, and nothing reached the tap.\n' ;;
+                     printf '\nIf this summary still says *awaiting approval* and the run has finished, the deployment was rejected or it expired: the release stays a prerelease and no appcast was published, so nothing reached the tap or any installed copy.\n' ;;
               esac
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # The manual gate. Everything above has already happened and is already public by the
-  # time this is asked for; all that waits here is the copy into the tap, which is the
-  # only part that changes what `brew upgrade` gives other people.
+  # The manual gate. The build, notarization and the release (as a prerelease) have
+  # already happened by the time this is asked for; what waits here is everything that
+  # changes what other people get: the signed appcast, the promotion to Latest that
+  # moves every installed copy's update feed to this release, and the copy into the tap
+  # that `brew upgrade` reads. In that order, so the tap never offers a version the
+  # in-app channel is not already serving.
   #
-  # ubuntu-latest, not macOS: this needs git, ssh and gh and nothing from the Apple
-  # toolchain, so there is no reason to pay ten times the rate or queue for a macOS
-  # runner to move one text file.
+  # macos-15, not ubuntu-latest: Sparkle's sign_update is a macOS binary. It stays one
+  # job, because each job that names the environment waits for its own approval.
   publish-tap:
     needs: release
     # `needs` without always() already means this is skipped unless release succeeded;
@@ -647,14 +735,75 @@ jobs:
     # version output is the tag minus its leading `v`, so a SemVer pre-release suffix is
     # detected identically and the `v` cannot contribute a false negative.
     if: needs.release.outputs.notarized == 'true' && !contains(needs.release.outputs.version, '-')
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     # Required reviewers on this environment are the whole mechanism: the job reaches
-    # "Waiting" and stays there until a reviewer approves it in the run's page.
+    # "Waiting" and stays there until a reviewer approves it in the run's page. GitHub
+    # also withholds the environment's own secrets until then, which is where
+    # SPARKLE_ED_PRIVATE_KEY is meant to live.
     environment: homebrew-tap
     permissions:
-      contents: read   # only to download the cask asset the release job attached
+      # To attach appcast.xml to the release and to promote it (edit) to Latest, as
+      # well as to download the zip and the cask the release job attached.
+      contents: write
 
     steps:
+      # The appcast scripts and the Sparkle pin, at this run's own commit (a re-run
+      # keeps it). In src/ so the tap step below keeps working in the job's root exactly
+      # as before; no credentials are left in the checkout.
+      - uses: actions/checkout@v5
+        with:
+          path: src
+          persist-credentials: false
+
+      # The same pinned, hash-checked Sparkle the build embedded, for sign_update.
+      - name: Fetch the pinned Sparkle tools
+        run: |
+          set -eu
+          . src/scripts/sparkle.sh
+          sparkle_extract_to "$RUNNER_TEMP/sparkle"
+          echo "SPARKLE_TREE=$RUNNER_TEMP/sparkle" >> "$GITHUB_ENV"
+
+      # The only place in either workflow that names the signing secret, so GitHub sends
+      # its value to no other job or step. It reaches sign_update only on stdin. The
+      # script refuses an empty secret before any gh call, checks the key pair against
+      # the SUPublicEDKey inside the released zip, uploads the appcast unless the release
+      # already carries the same bytes, and then promotes the release to Latest — unless
+      # a newer release is already Latest (a re-run of an older one), when it changes
+      # nothing and reports `superseded`. See scripts/publish-appcast.sh.
+      - name: Sign and publish the appcast
+        id: appcast
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.release.outputs.version }}
+          APPCAST_COPY: ${{ runner.temp }}/appcast.xml
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          set +x
+          sh src/scripts/publish-appcast.sh "$VERSION"
+
+      # What installed copies actually fetch, through GitHub's Latest redirect, must be
+      # the appcast just published before the tap is touched; otherwise the two channels
+      # would disagree in an unknown way. Retried because the redirect can lag the
+      # promotion by a few seconds. Re-running the job is safe if this fails.
+      - name: Confirm the live feed
+        if: steps.appcast.outputs.outcome != 'superseded'
+        env:
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          FEED="https://github.com/$GH_REPO/releases/latest/download/appcast.xml"
+          for i in 1 2 3 4 5 6; do
+            if curl -fsSL --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/live-appcast.xml" "$FEED" \
+               && cmp -s "$RUNNER_TEMP/live-appcast.xml" "$RUNNER_TEMP/appcast.xml"; then
+              echo "live feed serves the published appcast (attempt $i)"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error title=Live feed mismatch::$FEED does not serve the appcast just published. The Homebrew tap was not touched; re-run this job."
+          exit 1
+
       # Pushing to a *different* repository needs its own credential: the automatic
       # github.token is scoped to this one. That credential is an SSH **deploy key** on
       # the tap rather than a personal access token, chosen for how little it can do — a
@@ -666,20 +815,26 @@ jobs:
       # Without the key set, nothing here can run, but the cask is already rendered and
       # attached to the release by the job above, so a release never fails over a tap
       # that may not exist yet.
+      #
+      # Skipped when the appcast step reported `superseded`: a newer release is already
+      # Latest, and pushing this older cask would move brew users backwards.
       - name: Update the Homebrew tap
+        id: tap
+        if: steps.appcast.outputs.outcome != 'superseded'
         env:
           GH_TOKEN: ${{ github.token }}
-          # Required, not decorative. This job deliberately has no actions/checkout — it
-          # needs nothing from this repository's tree, only one asset from the release —
-          # so there is no git repository for `gh` to infer the target repo from, and the
-          # very first `gh` call dies with the distinctly unhelpful
+          # Required, not decorative. This step runs in the job's root, not in the src/
+          # checkout the appcast scripts come from, so there is no git repository here
+          # for `gh` to infer the target repo from, and the very first `gh` call would
+          # die with the distinctly unhelpful
           #
           #     failed to run git: fatal: not a git repository
           #
-          # That is exactly how the v1.0.1 tap push failed on its first ever execution:
-          # the release was built, notarized, published and approved, and this job then
-          # fell over before its first useful command. GH_REPO states the repository
-          # explicitly, which is the supported way to run `gh` outside a checkout.
+          # That is exactly how the v1.0.1 tap push failed on its first ever execution,
+          # when this job had no checkout at all: the release was built, notarized,
+          # published and approved, and this job then fell over before its first useful
+          # command. GH_REPO states the repository explicitly, which is the supported way
+          # to run `gh` outside a checkout.
           GH_REPO: ${{ github.repository }}
           TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           TAP_REPO: kairyu/homebrew-tap
@@ -763,20 +918,34 @@ jobs:
             "$VERSION" "$GITHUB_SERVER_URL" "$TAP_REPO" "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
           rm -f "$KEYFILE"
 
-      # The fourth outcome. The three exits above each report themselves, but a red exit
-      # at `gh release download` or at `gh api meta` — the host-key fetch, which has a
-      # recorded 403 on a runner's shared IP pool — would write nothing at all, leaving
-      # the release job's "awaiting approval" line as the last word on a run where the
-      # approval was in fact given and then failed.
-      - name: Run summary (tap push failed)
+      # The failure outcome. The exits above each report themselves, but a red exit
+      # anywhere in this job — the appcast step, the live-feed check, `gh release
+      # download`, or `gh api meta` (the host-key fetch, which has a recorded 403 on a
+      # runner's shared IP pool) — would otherwise write nothing, leaving the release
+      # job's "awaiting approval" line as the last word on a run where the approval was
+      # in fact given and then failed. publish-appcast.sh writes appcast_uploaded and
+      # promoted as soon as each becomes true, so this can say how far the run got.
+      - name: Run summary (publish-tap failed)
         if: failure()
         env:
           TAP_REPO: kairyu/homebrew-tap
+          TAG: v${{ needs.release.outputs.version }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          APPCAST_UPLOADED: ${{ steps.appcast.outputs.appcast_uploaded }}
+          PROMOTED: ${{ steps.appcast.outputs.promoted }}
+          TAP_OUTCOME: ${{ steps.tap.outcome }}
         run: |
           set -eu
+          if [ "${APPCAST_UPLOADED:-}" = yes ]; then APPCAST='attached to the release'; else APPCAST='**not** published'; fi
+          if [ "${PROMOTED:-}" = yes ]; then
+            STATE='is Latest, so installed copies are offered it'
+          else
+            STATE='is still a prerelease, so it has reached no installed copy'
+          fi
+          # shellcheck disable=SC2016
+          if [ "${TAP_OUTCOME:-}" = success ]; then TAP='updated'; else TAP='**not** updated, and `brew upgrade` still offers the previous version'; fi
           # Literal Markdown backticks in a single-quoted format string; see the note in
           # the step above.
           # shellcheck disable=SC2016
-          printf '### Homebrew tap\n\n:rotating_light: **Not updated — this job failed after the approval was given.** `%s` is unchanged and `brew upgrade` still offers the previous version. The release itself is published and carries the cask as `anyway-connect.rb`. See [the step log](%s); re-running just this job is safe, because the cask is downloaded from the release rather than re-rendered.\n' \
-            "$TAP_REPO" "$RUN_URL" >> "$GITHUB_STEP_SUMMARY"
+          printf '### In-app updates and Homebrew tap\n\n:rotating_light: **This job failed after the approval was given.** Appcast: %s. Release: `%s` %s. Tap `%s`: %s. See [the step log](%s); re-running just this job is safe: every step checks what is already done, and the zip and cask are downloaded from the release rather than rebuilt.\n' \
+            "$APPCAST" "$TAG" "$STATE" "$TAP_REPO" "$TAP" "$RUN_URL" >> "$GITHUB_STEP_SUMMARY"

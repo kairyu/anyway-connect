@@ -56,6 +56,15 @@ cask "anyway-connect" do
     strategy :github_latest
   end
 
+  # The app updates itself with Sparkle. \`auto_updates true\` tells Homebrew so: \`brew
+  # upgrade\` compares the installed app's own version with the tap's and leaves it alone
+  # once the app has updated itself, and upgrades it as before if brew gets there first.
+  # \`brew upgrade --greedy\` always reinstalls. brew's own recorded version may lag the
+  # installed one by design.
+  #
+  # No blank line before depends_on: \`brew style\` puts auto_updates in depends_on's
+  # stanza group.
+  auto_updates true
   # The app drives an external openconnect binary; without one it launches but cannot
   # connect. vpnc-script comes from the same formula, along with thirteen transitive
   # dependencies of its own — gnutls, p11-kit, ca-certificates and so on — which is why
@@ -162,6 +171,8 @@ cask "anyway-connect" do
 
   zap trash: [
     "~/.config/anyway-connect",
+    "~/Library/Caches/me.kairyu.anywayconnect",
+    "~/Library/HTTPStorages/me.kairyu.anywayconnect",
     "~/Library/Preferences/me.kairyu.anywayconnect.plist",
   ]
 

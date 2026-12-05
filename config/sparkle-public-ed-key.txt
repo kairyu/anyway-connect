@@ -1,0 +1,11 @@
+# Sparkle EdDSA (Ed25519) public key for AnywayConnect's in-app updates.
+#
+# build-app.sh writes it into the app's Info.plist as SUPublicEDKey. The app installs
+# an update only when the appcast and the update archive are signed by the matching
+# private key, which lives only in the release pipeline's secrets.
+#
+# The first line below that is neither a comment nor blank must be the base64 public
+# key (44 characters). While it is a placeholder, builds still succeed but have
+# updates turned off, and the release workflow refuses to publish a final version.
+# See docs/FEATURES.md#in-app-updates.
+PLACEHOLDER-sparkle-public-ed-key-not-yet-generated

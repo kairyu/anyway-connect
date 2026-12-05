@@ -133,6 +133,25 @@ enum PrivilegedInstaller {
         try runAsRoot(installCommand(backend))
     }
 
+    /// Bring the daemon backend up to date: copy the support files when they have
+    /// drifted, and replace the daemon's registration only when it isn't already current.
+    /// Shared by Settings' Install button and the post-update prompt, so the two cannot
+    /// diverge. The caller works out both flags; see `GeneralPane.installDaemonBackend()`
+    /// for why each one matters.
+    ///
+    /// Blocks, and may raise the authentication panel: call off the main thread.
+    static func refreshDaemonBackend(needsSupportFiles: Bool, daemonAlreadyCurrent: Bool) throws {
+        if needsSupportFiles {
+            try install(.daemon)
+        }
+        // Replacing a stale daemon means tearing the old registration down and
+        // putting it back — and waiting for launchd in between, which is what
+        // reregister() exists to do.
+        if !daemonAlreadyCurrent {
+            try PrivilegedClient.shared.reregister()
+        }
+    }
+
     /// Withdraws the sudo grant and the helper, leaving the support files: the
     /// daemon backend still needs those, and removing them would break it.
     static func removeRootHelper() throws {

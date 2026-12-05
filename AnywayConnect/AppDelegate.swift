@@ -21,6 +21,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// setting is on starts from the config as loaded rather than from whenever the
     /// menu was first built.
     var publicIP: PublicIPMonitor!
+
+    /// Whether this build updates at all, from its Info.plist. Decides the menu row on
+    /// its own, so a development build never shows it whatever the updater says.
+    let updateDecision = UpdaterPolicy.decide(Bundle.main.infoDictionary ?? [:])
+    var updater: AppUpdater?
+    /// Asks once per new build to refresh stale root-owned files; see SupportFileRefresh.
+    var supportRefresh: SupportFileRefresh.Coordinator?
     /// Finds the row in a menu that is already open, so a lookup landing while the
     /// user is looking at it updates in place.
     private static let publicIPTag = 0x1919
@@ -53,6 +60,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.applicationIconImage = AppIcon.standard
 
         resolveWrapperPaths()
+        // After the single-instance block, so a redundant launch that exits never
+        // starts an updater. Builds that don't update create no Sparkle controller.
+        updater = AppUpdater(isBusy: { [weak self] in self?.busy ?? false })
+        supportRefresh = SupportFileRefresh.Coordinator(
+            build: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "",
+            updatesEnabled: updateDecision == .enabled,
+            present: { action, answer in
+                // The user has just chosen Install and Relaunch, so focus is expected.
+                NSApp.activate()
+                let r = SupportFileRefresh.makeAlert(for: action).runModal()
+                answer(r == .alertFirstButtonReturn)
+            })
+        supportRefresh?.checkAfterLaunch(isBusy: { [weak self] in self?.busy ?? false })
         publicIP = PublicIPMonitor(isEnabled: { ConfigStore.shared.config.general.menubar.showPublicIP })
         publicIP.onChange = { [weak self] in self?.publicIPDidChange() }
         // Settings writes the checkbox through ConfigStore; listening here catches the
@@ -588,6 +608,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // poll must never send a request, so the next menu open does the lookup.
         if newState != state { publicIP.forget() }
         state = newState
+        // A post-update refresh that had to wait for the tunnel to go down resumes on
+        // the first poll that sees it down and idle. Otherwise this costs nothing.
+        let disconnected: Bool
+        if case .disconnected = newState { disconnected = true } else { disconnected = false }
+        supportRefresh?.poll(disconnected: disconnected, busy: busy)
         if case let .connected(key, _) = newState { lastEndpointKey = key; reconnectAttempts = 0 }
         updateButton(); rebuildMenu()
     }
@@ -834,7 +859,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func openSettings() {
-        if settingsWC == nil { settingsWC = SettingsWindowController() }
+        if settingsWC == nil {
+            settingsWC = SettingsWindowController()
+            settingsWC?.general.updater = updater
+        }
         settingsWC?.reloadFromConfig()
         settingsWC?.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -883,6 +911,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func doRefresh() { refresh() }
+    @objc func checkForUpdatesMenu(_ sender: NSMenuItem) { updater?.checkForUpdates() }
+
+    /// "Check for Updates…" (or "Update Available: X…"), only in builds that update.
+    private func addUpdateItem(to menu: NSMenu) {
+        if let it = UpdateMenu.makeItem(UpdateMenu.state(updateDecision, updater),
+                                        target: self, action: #selector(checkForUpdatesMenu(_:))) {
+            if it.image == nil { it.image = Self.blankMark }
+            menu.addItem(it)
+        }
+    }
     @objc func quitApp() { NSApp.terminate(nil) }
 
     // MARK: - Menu
@@ -974,6 +1012,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(item("Set up in Settings…", #selector(openSettings), ",", sym("gearshape")))
             menu.addItem(.separator())
             menu.addItem(item("Refresh status", #selector(doRefresh), "r", sym("arrow.clockwise")))
+            addUpdateItem(to: menu)
             menu.addItem(.separator())
             menu.addItem(item("Quit AnywayConnect", #selector(quitApp), "q", sym("xmark.rectangle")))
             return Self.showingImages(menu)
@@ -1073,6 +1112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // than one that appears by magic in exactly one row.
         menu.addItem(item("Settings…", #selector(openSettings), ",", sym("gearshape")))
         menu.addItem(item("About AnywayConnect", #selector(showAbout), "", sym("info.circle")))
+        addUpdateItem(to: menu)
         menu.addItem(.separator())
         // A boxed cross, as Rectangle and Karabiner both use for Quit. `power` read as
         // "shut down the machine" rather than "close this app".

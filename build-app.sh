@@ -221,6 +221,8 @@ echo "  compiling $BIN"
     "$SRC_DIR/VPNRunner.swift" \
     "$SRC_DIR/AppIcon.swift" \
     "$SRC_DIR/PublicIP.swift" \
+    "$SRC_DIR/Updater.swift" \
+    "$SRC_DIR/SupportFileRefresh.swift" \
     "$SRC_DIR/AppDelegate.swift" \
     "$SRC_DIR/SettingsWindow.swift" \
     "$SRC_DIR/main.swift"

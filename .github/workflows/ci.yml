@@ -92,6 +92,12 @@ jobs:
       # never reaches. Without this step the guard would go unexercised until a bump.
       - name: Test cask uninstall guard
         run: sh test/test-cask-guard.sh
+      # The release pipeline's Sparkle scripts and release.yml's structure, with
+      # throwaway keys and a stub gh. Here because the scripts only ever run for real in
+      # the approval-gated publish-tap job, after a release has been notarized, where a
+      # defect would leave a version stuck as a prerelease. Needs no secrets.
+      - name: Test Sparkle release scripts
+        run: sh test/test-sparkle-release.sh
 
       # ditto rather than zip, to preserve the bundle's symlinks and resource forks.
       # actions/upload-artifact would otherwise flatten the signature and the download

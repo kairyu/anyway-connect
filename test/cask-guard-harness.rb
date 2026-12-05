@@ -19,8 +19,17 @@
 # The pids are real. The EPERM case is the entire reason this guard can be trusted, and
 # only a live root-owned process exercises it.
 
+# Homebrew's namespace, reproduced closely enough to resolve constants the way brew does.
+# A cask's blocks run inside `module Cask`, where the bare name `Cask` means the class
+# Cask::Cask, not the module. So `Cask::CaskError` written in a cask is looked up as
+# Cask::Cask::CaskError and raises NameError; only `::Cask::CaskError` reaches the real
+# class. 1.0.5 shipped the unqualified form, and `brew upgrade` printed "uninitialized
+# constant Cask::Cask::CaskError" instead of the refusal. This harness used to define
+# the error at the top level and evaluate the block there, where the wrong name
+# resolved fine, so it could not see the bug.
 module Cask
   class CaskError < RuntimeError; end
+  class Cask; end
 end
 
 PID_FILE = "/var/run/anyway-connect.pid"
@@ -67,11 +76,23 @@ stop = (start + 1...lines.length).find { |i| lines[i] == "  end\n" }
 abort "FAIL: unterminated uninstall_preflight block" unless stop
 body = lines[(start + 1)...stop].join
 
+module Cask
+  # Compiles the block body with `module Cask` as its lexical scope, as brew does. The
+  # block is then run with instance_exec, which changes `self` (so system_command
+  # reaches the shim) but not constant lookup, which stays with the lexical scope.
+  def self.compile_guard(src)
+    eval("proc { #{src} }", binding, "uninstall_preflight", 1)
+  end
+end
+
 def attempt(body)
-  DSLShim.new.instance_eval(body)
+  DSLShim.new.instance_exec(&Cask.compile_guard(body))
   :allowed
-rescue Cask::CaskError => e
+rescue ::Cask::CaskError => e
   [:refused, e.message]
+rescue NameError => e
+  # The shipped 1.0.5 failure mode: the refusal never reaches the user, a Ruby error does.
+  [:name_error, e.message]
 end
 
 # A live process of our own, a live root-owned one, and a reaped one.

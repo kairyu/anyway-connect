@@ -142,7 +142,11 @@ cask "anyway-connect" do
     live = pids.uniq.select { |pid| alive.call(pid) }
 
     if live.any? && ENV["ANYWAY_CONNECT_ALLOW_LIVE_TEARDOWN"].nil?
-      raise Cask::CaskError, <<~EOM
+      # \`::Cask::CaskError\`, fully qualified. A cask's blocks run inside \`module Cask\`,
+      # where a bare \`Cask\` is the class Cask::Cask, so \`Cask::CaskError\` looks up
+      # Cask::Cask::CaskError and raises NameError. 1.0.5 shipped that: the guard
+      # refused correctly, but brew showed "uninitialized constant" instead of this.
+      raise ::Cask::CaskError, <<~EOM
         AnywayConnect's tunnel is still up (openconnect pid #{live.join(", ")}).
 
         Uninstalling or upgrading now would unregister the privileged daemon and then

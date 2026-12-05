@@ -16,7 +16,7 @@ import Sparkle
 enum UpdaterPolicy {
     enum Decision: Equatable {
         case enabled
-        /// The reason is shown in the Settings help popover.
+        /// The reason why, for logs and the e2e host.
         case disabled(String)
     }
 
@@ -71,6 +71,12 @@ protocol UpdaterControlling: AnyObject {
     func checkForUpdates()
 }
 
+extension Notification.Name {
+    /// Posted on the main thread when `canCheckForUpdates` may have changed, so
+    /// Settings can enable or disable Check Now.
+    static let updaterStateDidChange = Notification.Name("AnywayConnectUpdaterStateDidChange")
+}
+
 enum UpdateMenuState: Equatable {
     case hidden
     case check(enabled: Bool)
@@ -122,6 +128,7 @@ class AppUpdater: NSObject, UpdaterControlling, SPUUpdaterDelegate, SPUStandardU
     private let currentVersion: String
     private let isBusy: () -> Bool
     private var relaunchWait: Timer?
+    private var canCheckObservation: NSKeyValueObservation?
 
     /// `isBusy` is AppDelegate's connect/disconnect flag; a relaunch waits for it.
     init(info: [String: Any] = Bundle.main.infoDictionary ?? [:], isBusy: @escaping () -> Bool) {
@@ -140,6 +147,12 @@ class AppUpdater: NSObject, UpdaterControlling, SPUUpdaterDelegate, SPUStandardU
         do {
             try c.updater.start()
             controller = c
+            // Sparkle documents this property as KVO compliant.
+            canCheckObservation = c.updater.observe(\.canCheckForUpdates) { _, _ in
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: .updaterStateDidChange, object: nil)
+                }
+            }
         } catch {
             NSLog("AnywayConnect: updater failed to start: \(error.localizedDescription)")
             decision = .disabled("Updates couldn't start: \(error.localizedDescription)")

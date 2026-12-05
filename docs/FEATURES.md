@@ -174,7 +174,7 @@ Three panes: **General**, **Profiles**, **Logs**.
 | Row | Notes |
 | --- | --- |
 | Start up | "Launch AnywayConnect at login". Reads and writes `SMAppService.mainApp` directly rather than storing a bool, so it cannot disagree with the system. Awaiting approval counts as on, and says so in the tooltip. |
-| Updates | "Check for updates automatically", on by default. It is Sparkle's own setting, kept in the app's defaults rather than the config file. The "?" button explains the daily check. In a build that does not update, the checkbox is disabled and the popover says why. See [In-app updates](#in-app-updates). |
+| Updates | "Check for updates automatically", on by default. It is Sparkle's own setting, kept in the app's defaults rather than the config file. **Check Now** beside it checks at once, like the menu's Check for Updates…, and is greyed out while a check is already running. In a build that does not update, the checkbox is disabled and Check Now is absent. See [In-app updates](#in-app-updates). |
 | Active profile | |
 | Menu bar | "Show endpoint name in the menu bar" — the same value the menu's toggle writes. "Show public IP in the menu", on by default. The "?" button beside it opens a popover (same text as its tooltip) saying it asks Cloudflare (1.1.1.1); see [Public IP](#public-ip). |
 | Auto-reconnect | Enable, plus max retries and delay in seconds. |
@@ -538,8 +538,9 @@ pinned to one version and SHA-256 in `scripts/sparkle.sh`. Sparkle checks once a
 exists it shows its own window: **Install Update**, **Remind Me Later** or **Skip This
 Version**. Nothing is downloaded or installed until you choose Install Update.
 Automatic installation is not offered at all (`SUAllowsAutomaticUpdates` is false).
-"Check for Updates…" in the menu checks at once; **Settings ▸ General ▸ Updates**
-turns the daily check off, after which the app makes no update requests.
+"Check for Updates…" in the menu, or **Check Now** in **Settings ▸ General ▸ Updates**,
+checks at once; the checkbox on that row turns the daily check off, after which the app
+makes no update requests.
 
 Installing quits the app, replaces the bundle and relaunches it. The tunnel is not
 stopped: quitting never disconnects (see [Why uninstalling is

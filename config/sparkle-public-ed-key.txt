@@ -8,4 +8,4 @@
 # key (44 characters). While it is a placeholder, builds still succeed but have
 # updates turned off, and the release workflow refuses to publish a final version.
 # See docs/FEATURES.md#in-app-updates.
-PLACEHOLDER-sparkle-public-ed-key-not-yet-generated
+qX3dh7AC+SW8+PP9F5+aCqEsduKUtFiTyJBiHem+5D4=

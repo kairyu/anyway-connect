@@ -339,8 +339,12 @@ for kind in placeholder malformed real; do
         done
     done
 done
+# The committed key file now holds the real key, so it must let a configured final
+# release through. The placeholder refusal is covered by the matrix above.
 SPARKLE_SIGNING_CONFIGURED=true sh "$ROOT/scripts/require-sparkle-keys.sh" v9.9.9 > "$WORK/req.out" 2>&1
-check "the committed key file refuses a final release while it holds the placeholder" test $? = 1
+check "the committed key file lets a configured final release through" test $? = 0
+check "the committed key is a real 44-character base64 key" \
+    test -n "$(grep -vE '^[[:space:]]*(#|$)' "$ROOT/config/sparkle-public-ed-key.txt" | head -1 | grep -E '^[A-Za-z0-9+/]{43}=$')"
 
 # --- sparkle-key.swift -----------------------------------------------------------
 note "sparkle-key.swift"

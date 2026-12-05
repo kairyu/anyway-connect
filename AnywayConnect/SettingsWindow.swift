@@ -509,9 +509,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
     private var publicIPPopover: NSPopover?
     private var launchAtLogin: NSButton!
     private var checkUpdates: NSButton!
-    private var updatesHelp: NSButton!
-    private var updatesPopover: NSPopover?
-    private var updatesHelpText = GeneralPane.updatesExplanation
+    private var checkNowButton: NSButton!
     /// Set by AppDelegate.openSettings() before the first reload. A protocol rather
     /// than AppUpdater, so a harness can show this pane without starting Sparkle.
     var updater: UpdaterControlling?
@@ -563,12 +561,8 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         // Not wired to apply() either: this is Sparkle's own setting, kept in its
         // defaults, and Sparkle's documentation asks apps not to shadow it.
         checkUpdates = check("Check for updates automatically", #selector(toggleAutomaticUpdateChecks))
-        updatesHelp = NSButton(title: "", target: self, action: #selector(showUpdatesHelp))
-        updatesHelp.bezelStyle = .helpButton
-        updatesHelp.controlSize = .small
-        updatesHelp.toolTip = updatesHelpText
-        updatesHelp.setAccessibilityLabel("About update checks")
-        updatesHelp.translatesAutoresizingMaskIntoConstraints = false
+        // The same action as the menu's Check for Updates…; Sparkle shows the result.
+        checkNowButton = button("Check Now", #selector(checkForUpdatesNow))
         autoReconnect = check("Reconnect automatically if the tunnel drops", #selector(apply))
         maxRetries = field(width: 52, id: "maxRetries", delegate: self)
         retryDelay = field(width: 52, id: "retryDelay", delegate: self)
@@ -645,10 +639,11 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         publicIPRow.orientation = .horizontal
         publicIPRow.alignment = .centerY
         publicIPRow.spacing = 4
-        let updatesRow = NSStackView(views: [checkUpdates, updatesHelp])
+        // Centred: the push button is taller than the checkbox.
+        let updatesRow = NSStackView(views: [checkUpdates, checkNowButton])
         updatesRow.orientation = .horizontal
         updatesRow.alignment = .centerY
-        updatesRow.spacing = 4
+        updatesRow.spacing = 8
 
         let rows: [[NSView]] = [
             // First row, where macOS apps conventionally put this. It sits above the
@@ -762,17 +757,8 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         + "With split routing, bypassed destinations may see a different address. "
         + "Turned off, the app makes no requests."
 
-    static let updatesExplanation =
-        "Once a day AnywayConnect asks github.com/kairyu/anyway-connect whether a newer "
-        + "release exists. It never installs anything without asking you first. "
-        + "Turned off, it makes no update requests; Check for Updates… in the menu still works."
-
     @objc private func showPublicIPHelp(_ sender: NSButton) {
         showHelp(Self.publicIPExplanation, from: sender, store: &publicIPPopover)
-    }
-
-    @objc private func showUpdatesHelp(_ sender: NSButton) {
-        showHelp(updatesHelpText, from: sender, store: &updatesPopover)
     }
 
     /// The "?" popover, shared by every help button in the pane. A second click on the
@@ -1286,23 +1272,30 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         reloadUpdateSettings()
     }
 
+    @objc private func checkForUpdatesNow() {
+        updater?.checkForUpdates()
+        // Sparkle stops allowing a check while this one runs; the KVO notification
+        // re-enables the button when it finishes.
+        reloadUpdateSettings()
+    }
+
     /// Show the updater's state. Internal so a harness can call it without `reload()`,
     /// which reads the config and polls the real helper.
     ///
-    /// In a build that does not update, the checkbox is disabled and the "?" says why,
-    /// rather than the row being missing: the reason is a property of the build.
+    /// In a build that does not update, the checkbox is disabled rather than missing,
+    /// and Check Now is hidden, as the menu hides Check for Updates….
     func reloadUpdateSettings() {
         guard checkUpdates != nil else { return }
-        let decision = updater?.decision ?? .disabled("Updates are not available in this build.")
-        let enabled = decision == .enabled
+        let enabled = updater?.decision == .enabled
         checkUpdates.isEnabled = enabled
         checkUpdates.state = enabled && (updater?.automaticallyChecksForUpdates ?? false) ? .on : .off
-        if case .disabled(let reason) = decision {
-            updatesHelpText = Self.updatesExplanation + "\n\n" + reason
-        } else {
-            updatesHelpText = Self.updatesExplanation
-        }
-        updatesHelp.toolTip = updatesHelpText
+        checkNowButton.isHidden = !enabled
+        checkNowButton.isEnabled = enabled && (updater?.canCheckForUpdates ?? false)
+    }
+
+    @objc private func updaterStateDidChange() {
+        guard isViewLoaded else { return }
+        reloadUpdateSettings()
     }
 
     override var focusChain: [NSView] {
@@ -1319,6 +1312,10 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(configDidChange),
             name: ConfigStore.didChangeNotification, object: nil)
+        // Sparkle allows a check again once the running one ends.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(updaterStateDidChange),
+            name: .updaterStateDidChange, object: nil)
     }
 
     @objc private func configDidChange() {

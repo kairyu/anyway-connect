@@ -57,8 +57,9 @@ uninstall stanza cleans up, is in
 
 Release builds update themselves with [Sparkle](https://sparkle-project.org). Once
 a day the app asks GitHub whether a newer release exists and, if one does, asks you
-before downloading or installing anything. **Check for Updates…** in the menu checks
-straight away, and **Settings ▸ General ▸ Updates** turns the daily check off.
+before downloading or installing anything. **Check for Updates…** in the menu, or
+**Check Now** in **Settings ▸ General ▸ Updates**, checks straight away, and the same
+Settings row turns the daily check off.
 Installing quits and relaunches the app; the VPN connection stays up.
 
 An update is installed only if both the feed and the download carry a valid

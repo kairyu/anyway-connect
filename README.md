@@ -53,6 +53,30 @@ More on the tap, including why it isn't in `homebrew/cask` and what the cask's
 uninstall stanza cleans up, is in
 [docs/FEATURES.md](docs/FEATURES.md#homebrew).
 
+## Updates
+
+Release builds update themselves with [Sparkle](https://sparkle-project.org). Once
+a day the app asks GitHub whether a newer release exists and, if one does, asks you
+before downloading or installing anything. **Check for Updates…** in the menu checks
+straight away, and **Settings ▸ General ▸ Updates** turns the daily check off.
+Installing quits and relaunches the app; the VPN connection stays up.
+
+An update is installed only if both the feed and the download carry a valid
+signature from the project's update key, which is built into the app.
+Development, pull-request and release-candidate builds never check for updates.
+
+If you installed with Homebrew, nothing changes for you. The cask declares
+`auto_updates true`, so `brew upgrade` leaves the app alone once it has updated
+itself, and still upgrades it if brew gets there first. `brew upgrade --greedy`
+always reinstalls.
+
+An update cannot replace the root-owned files the privileged helper installed. When
+a new version changes them, the app asks once, after relaunching, whether to update
+them, which takes an administrator password.
+
+How the feed, the signing key and the release approval fit together is in
+[docs/FEATURES.md](docs/FEATURES.md#in-app-updates).
+
 ## First run
 
 1. Launch it; a globe appears in the menu bar.
@@ -170,9 +194,15 @@ Shipping is four beats, and pushing a tag is not one of them:
 2. **Open a pull request.** Its run publishes a notarized
    `v<VERSION>-rc.<run>` prerelease you can install and test. The Homebrew tap
    is untouched and nobody is asked to approve anything.
-3. **Merge.** That is what creates the annotated `v<VERSION>` tag and the real
-   release.
-4. **Approve the tap push.** Nothing reaches `kairyu/homebrew-tap` until you do.
+3. **Merge.** That is what creates the annotated `v<VERSION>` tag and the
+   release, which stays a prerelease for now.
+4. **Approve the publish step.** Nothing reaches users until you do: the
+   approval publishes the signed update feed, makes the release Latest, and pushes
+   the cask to `kairyu/homebrew-tap`.
+
+A final release also needs the update signing key set up once; until it is, the
+release workflow refuses with a message saying what is missing (see
+[In-app updates](docs/FEATURES.md#in-app-updates)).
 
 Leaving `VERSION` alone releases nothing, which is the ordinary case. A
 hand-pushed `v*` tag still works as an escape hatch. See

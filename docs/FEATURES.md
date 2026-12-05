@@ -17,6 +17,7 @@ and why, in the places where the reasoning is not obvious from the outside.
 - [Only one copy runs at a time](#only-one-copy-runs-at-a-time)
 - [Icons](#icons)
 - [Config](#config)
+- [In-app updates](#in-app-updates)
 - [Build pipeline](#build-pipeline)
 - [CI and releases](#ci-and-releases)
 - [Homebrew](#homebrew)
@@ -83,8 +84,15 @@ Layout, top to bottom:
    column with a glyph that said nothing, since each row *is* an endpoint.
 6. **Profile** submenu, when more than one profile exists, ticking the active one.
 7. **Show / Hide endpoint name**, **Refresh status**, **Settings…**,
-   **About AnywayConnect**.
+   **About AnywayConnect**, then **Check for Updates…** in release builds.
 8. **Quit AnywayConnect**.
+
+"Check for Updates…" reads **Update Available: 1.0.6…** while Sparkle is holding
+back a scheduled update you have not answered yet; clicking it brings that update's
+window back. It is greyed out while a check is already running, and absent, not
+greyed out, in builds that do not update (see [Which builds
+update](#which-builds-update)), like the other rows this menu hides when they cannot
+do anything. With no profiles configured it follows "Refresh status" instead.
 
 The name toggle is worded as the action it performs rather than checkmarked —
 the same pattern as "Show/Hide Sidebar" — because with a symbol in every row
@@ -166,6 +174,7 @@ Three panes: **General**, **Profiles**, **Logs**.
 | Row | Notes |
 | --- | --- |
 | Start up | "Launch AnywayConnect at login". Reads and writes `SMAppService.mainApp` directly rather than storing a bool, so it cannot disagree with the system. Awaiting approval counts as on, and says so in the tooltip. |
+| Updates | "Check for updates automatically", on by default. It is Sparkle's own setting, kept in the app's defaults rather than the config file. The "?" button explains the daily check. In a build that does not update, the checkbox is disabled and the popover says why. See [In-app updates](#in-app-updates). |
 | Active profile | |
 | Menu bar | "Show endpoint name in the menu bar" — the same value the menu's toggle writes. "Show public IP in the menu", on by default. The "?" button beside it opens a popover (same text as its tooltip) saying it asks Cloudflare (1.1.1.1); see [Public IP](#public-ip). |
 | Auto-reconnect | Enable, plus max retries and delay in seconds. |
@@ -521,6 +530,190 @@ reference only and the app never installs it.
 State lives alongside it in `~/.config/anyway-connect/state/`: the tunnel log, the
 instance lock, and any transient cookie file.
 
+## In-app updates
+
+Release builds update themselves with [Sparkle](https://sparkle-project.org) 2,
+pinned to one version and SHA-256 in `scripts/sparkle.sh`. Sparkle checks once a day
+(its default interval) without asking permission first, and when a newer release
+exists it shows its own window: **Install Update**, **Remind Me Later** or **Skip This
+Version**. Nothing is downloaded or installed until you choose Install Update.
+Automatic installation is not offered at all (`SUAllowsAutomaticUpdates` is false).
+"Check for Updates…" in the menu checks at once; **Settings ▸ General ▸ Updates**
+turns the daily check off, after which the app makes no update requests.
+
+Installing quits the app, replaces the bundle and relaunches it. The tunnel is not
+stopped: quitting never disconnects (see [Why uninstalling is
+guarded](#why-uninstalling-is-guarded)), and the relaunched app finds the running
+openconnect the same way it does after any restart. If a connect or disconnect is
+still running when you click **Install and Relaunch**, the relaunch waits until it
+finishes.
+
+### The feed
+
+Every copy reads `https://github.com/kairyu/anyway-connect/releases/latest/download/appcast.xml`.
+`latest` is whichever release GitHub marks Latest, so the feed moves to a new version
+exactly when that version is promoted, and only the approval step promotes anything:
+
+1. The release job publishes a final version as a GitHub **prerelease**. Latest, and
+   so the feed, still point at the previous release.
+2. Approving the `homebrew-tap` deployment runs `publish-tap`, which signs the
+   appcast, attaches it to the release, makes the release Latest, confirms that the
+   live feed URL serves the file it just published, and only then pushes the cask to
+   the tap.
+
+A rejected or expired approval therefore leaves a prerelease that reached nobody,
+through either channel. Each appcast has exactly one item, its own release. Release
+candidates never get one (`scripts/make-appcast.sh` refuses hyphenated versions),
+and the app also ignores any rc item that reaches a feed anyway.
+
+Releases before the first one with Sparkle (1.0.4 and earlier) cannot update
+themselves. Their users reach it through `brew upgrade` or a manual download, as
+before.
+
+### Which builds update
+
+The app decides at launch from its own Info.plist (`UpdaterPolicy` in
+`AnywayConnect/Updater.swift`). A build that does not update creates no updater at
+all, so it makes no request and schedules nothing.
+
+| `CFBundleVersion` | Public key | Updates |
+| --- | --- | --- |
+| `1.0.5` (a final release) | real | yes |
+| `1.0.1-dev`, `1.0.4-3-gabc1234-dirty` (local development) | any | no |
+| `0.0.0-pr12.34` (pull-request build) | any | no |
+| `1.0.5-rc.40` (release candidate) | any | no |
+| `0.0.0` (a source build with no tags) | any | no |
+| `1.0.5` | placeholder or missing | no |
+
+A local build exactly at a release tag is release-shaped and updates normally: it is
+the same source as that release.
+
+### Trust model
+
+An update is installed only if both of these hold:
+
+- the appcast carries a valid EdDSA signature by the public key built into the
+  running app (`SURequireSignedFeed`), and
+- the downloaded archive's EdDSA signature verifies before it is extracted
+  (`SUVerifyUpdateBeforeExtraction`).
+
+After extraction Sparkle also rejects an app whose code signature is present but
+invalid. So GitHub serving a tampered file cannot make the app install anything.
+With the private key stored as a `homebrew-tap` environment secret, neither a
+tampered download nor a stolen GitHub token can produce a signed update without the
+environment's approval. A repository secret is readable by any workflow a token
+holder can push.
+
+Two keys can authorize an update:
+
+- **The EdDSA key** is the everyday root of trust. Its public half is
+  `config/sparkle-public-ed-key.txt`, which `build-app.sh` writes into
+  `SUPublicEDKey`; nothing else defines a key. The private half is the secret
+  `SPARKLE_ED_PRIVATE_KEY`.
+- **The Developer ID signing identity** is the second. When an archive's EdDSA check
+  fails, Sparkle's key-rotation fallback accepts an archive that is itself Developer
+  ID signed by the running app's team. A zip cannot carry a code signature, so the
+  zips this project ships can only get in through EdDSA. A Developer-ID-signed DMG
+  could get in through the fallback. That certificate is already guarded as the
+  notarization identity (`APPLE_CERT_P12`).
+
+Keep an offline backup of the EdDSA private key. If it is lost, a Developer-ID-signed
+DMG through that fallback is the only way to rotate it; otherwise in-app updates stop
+and users update with `brew upgrade` or a manual download.
+
+The private key reaches Sparkle's `sign_update` only on stdin (`--ed-key-file -`),
+never in argv, a file or a log, and only in the one approval-gated step that names
+it. `scripts/make-appcast.sh` derives the public key from it and refuses to publish
+when that differs from the `SUPublicEDKey` inside the released zip, since a mismatched
+pair would sign feeds no installed copy accepts.
+
+### Setting up the signing key
+
+Releases are refused until this has been done once. The committed key file holds a
+placeholder, and the release workflow's gate refuses a final version with a message
+naming what is missing. Release candidates and pull-request builds are unaffected:
+they simply have updates disabled.
+
+1. Generate the key pair. Keychain-free:
+
+   ```
+   swift scripts/sparkle-key.swift generate sparkle-private.txt sparkle-public.txt
+   ```
+
+   or with Sparkle's `generate_keys` (in the Sparkle download's `bin/`), which stores
+   the key in the login keychain, followed by `generate_keys -x sparkle-private.txt`
+   to export it. Either way the private file holds the base64 of the 32-byte seed.
+2. Put the contents of `sparkle-public.txt` (or the public key `generate_keys`
+   printed) on the only non-comment line of `config/sparkle-public-ed-key.txt`, and
+   merge that through a pull request like any other change on `main`.
+3. Store the private key as the secret `SPARKLE_ED_PRIVATE_KEY`, preferably in the
+   approval environment, so GitHub releases it to a job only after the approval:
+
+   ```
+   gh secret set SPARKLE_ED_PRIVATE_KEY --env homebrew-tap < sparkle-private.txt
+   ```
+
+   A repository secret (`gh secret set SPARKLE_ED_PRIVATE_KEY < sparkle-private.txt`)
+   also works with no change to the workflow, with the weaker guarantee described
+   under [Trust model](#trust-model).
+4. Tell the gate it is set:
+
+   ```
+   gh variable set SPARKLE_SIGNING_CONFIGURED --body true
+   ```
+
+5. Keep an offline backup of `sparkle-private.txt`, then delete it.
+6. Optionally, restrict the `homebrew-tap` environment's deployment branches to
+   `main` (Settings ▸ Environments ▸ homebrew-tap ▸ Deployment branches), so only
+   runs from `main` can request the secret at all.
+
+**Why a variable as well as the secret.** The gate runs before the approval and
+cannot see the secret: `GITHUB_TOKEN` cannot read secrets, and naming the secret in a
+gate step would send its value to that runner. So the gate relies on the repository
+variable `SPARKLE_SIGNING_CONFIGURED`, which is a person's assertion rather than
+proof. If the variable is true but the secret is missing, the release is built and
+tagged as a prerelease, then fails after approval at "Sign and publish the appcast".
+Nothing reaches users. Set the secret and re-run `publish-tap` within 30 days, which
+is how long GitHub allows a re-run; after that a new `VERSION` is needed.
+
+### After an update: root-owned files
+
+An update replaces the app bundle, but not the copies of `route-wrapper.sh` and
+`vpnc-script` in `/usr/local/libexec/anyway-connect`, which are root-owned, nor a
+daemon launchd already has registered. So on the first launch of each new version
+(the defaults key `SupportFilesCheckedBuild` records which build was checked), the
+app compares them with what the new bundle carries. If installed files differ, or the
+running daemon reports an older protocol version than this build needs, it asks
+once:
+
+> **Update AnywayConnect's privileged files?** This version of AnywayConnect changed
+> the route and DNS scripts in /usr/local/libexec/anyway-connect, but this Mac is
+> still using the copies installed by an earlier version. An app update can't replace
+> root-owned files by itself. Updating asks for an administrator password once. Your
+> VPN connection is not interrupted.
+
+**Update…** runs the same installer Settings ▸ General uses; **Not Now** leaves
+Settings' Update button as the way back. Files that were never installed are not
+asked about. Re-registering an outdated daemon waits until the tunnel is down: the
+app defers the prompt while connected and asks again on the first poll that finds it
+disconnected and idle. Only release builds ask. The check runs after any in-place
+replacement, not only a Sparkle update, because a copied-over app leaves the files
+just as stale; after `brew upgrade` the cask's uninstall stanza has already removed
+them, so nothing is stale and nothing is asked.
+
+Two known limits:
+
+- **The running daemon keeps the old binary.** The daemon never exits on its own, so
+  after an update it keeps running the previous version's code until it is
+  re-registered or the Mac restarts. The prompt re-registers it only when the
+  protocol version says it is outdated, so a daemon change that does not bump
+  `PrivilegedProtocol`'s version takes effect only after **Install** again in Settings
+  ▸ General or a restart. Contributors: bump the protocol version for any daemon change
+  that must reach users at update time.
+- A sudo-helper version bump without a support-file change is not prompted for;
+  connects fall back to a password prompt until Install is run again in Settings ▸
+  General.
+
 ## Build pipeline
 
 `./build-app.sh` produces `AnywayConnect.app`. Beyond compiling:
@@ -544,10 +737,26 @@ instance lock, and any transient cookie file.
 - **A baked icon**, as above. The build fails if `iconutil` produces nothing,
   since an `Info.plist` promising an icon that isn't there gets the same blank page
   as no icon at all.
-- Signing is inner-to-outer, daemon first, with the hardened runtime.
+- **A pinned Sparkle.** `scripts/sparkle.sh` holds the version, the release URL and
+  the archive's SHA-256, with no environment override. The archive is cached in
+  `~/Library/Caches/anyway-connect-build` (or `$ANYWAY_BUILD_CACHE`) and re-hashed on
+  every use; a cached copy that does not match is downloaded once more, and a
+  download that does not match stops the build with "SHA-256 mismatch". The framework
+  goes into `Contents/Frameworks` without its XPC services, which exist for sandboxed
+  apps only. The build prints one `updates:` line saying whether this build will
+  update (see [Which builds update](#which-builds-update)); that is information, not
+  an error.
+- Signing is inner-to-outer with the hardened runtime: the daemon, then Sparkle's
+  `Autoupdate`, `Updater.app` and the framework (Sparkle's documented order, with no
+  `--deep`), then the app. Library validation only lets the app load a framework
+  signed by its own team, which is why Sparkle is re-signed with the app's identity.
 
 Without a Developer ID the build warns and signs ad-hoc. The app still runs, but
-the daemon cannot register and the app uses its sudo path.
+the daemon cannot register and the app uses its sudo path. An ad-hoc signature has
+no Team ID, so an ad-hoc build also carries the
+`com.apple.security.cs.disable-library-validation` entitlement, without which it
+would abort at launch on mapping Sparkle. Developer ID builds carry no entitlements,
+and `verify-bundle.sh` fails one that does.
 
 ## CI and releases
 
@@ -602,16 +811,19 @@ file's value explicitly.
 #### Trigger matrix
 
 `R` = release created, `P` = prerelease, `T` = tag created by the workflow,
-`A` = approval requested, `TAP` = cask pushed to the tap.
+`A` = approval requested, `TAP` = cask pushed to the tap. "Until approval" means a
+final version is created as a prerelease and becomes the Latest release, with its
+update feed, only when the approved `publish-tap` job promotes it (see [The
+feed](#the-feed)).
 
 | Event | R | P | T | A | TAP |
 | --- | --- | --- | --- | --- | --- |
-| push to `main`, `VERSION` changed | yes | no | yes, annotated `v<VERSION>` | **yes** | after approval |
+| push to `main`, `VERSION` changed | yes | until approval | yes, annotated `v<VERSION>` | **yes** | after approval |
 | push to `main`, `VERSION` unchanged | no | — | no | no | no |
 | same-repo PR, `VERSION` changed | yes | **yes** | yes, lightweight, at the PR head | no | no |
 | same-repo PR, `VERSION` unchanged | no | — | no | no | no |
 | fork PR, either way | no | — | no | no | no |
-| tag pushed by hand, `v1.0.3` | yes | no | no — it already exists | **yes** | after approval |
+| tag pushed by hand, `v1.0.3` | yes | until approval | no — it already exists | **yes** | after approval |
 | tag pushed by hand, `v1.0.3-rc.1` | yes | **yes** | no | no | no |
 | `workflow_dispatch` on a `v*` tag | yes | per hyphen | no | per hyphen | per hyphen |
 | `workflow_dispatch` on a branch | no | — | no | no | no — the gate fails with an explanation |
@@ -630,6 +842,10 @@ yields no release, no tag, no approval and no tap push:
 - `workflow_dispatch` is run against a branch rather than a tag.
 - A push to `main` whose base commit is not in the clone, which is what a
   force-pushed `main` looks like. Recover by pushing the `v<VERSION>` tag by hand.
+- A final version while `config/sparkle-public-ed-key.txt` still holds the
+  placeholder, or while the repository variable `SPARKLE_SIGNING_CONFIGURED` is not
+  `true`: such a release could never update itself. See [Setting up the signing
+  key](#setting-up-the-signing-key). Hyphenated tags are not affected.
 - A VERSION-driven release whose build is **not notarized**: no tag is created and
   nothing is published, so the version number is not spent on a build Gatekeeper
   would refuse and the same value can be retried.
@@ -704,6 +920,17 @@ build can pass signing and still fail all of them:
   daemon never listens on — so every connect would quietly fall back to sudo. This is
   the only place the two are compared.
 - The bundled `vpnc-script` really does have both `networksetup` calls guarded.
+- **Sparkle.** The framework is the pinned version, laid out with `Versions/Current`
+  → `B`, carries `Autoupdate` and `Updater.app` and no XPC services. The app links
+  `@rpath/Sparkle.framework/…` and has the `@executable_path/../Frameworks` rpath.
+  The framework, `Autoupdate` and `Updater.app` each verify, have the hardened runtime
+  and the app's Team ID. A Developer ID app must not carry
+  `disable-library-validation`. The Info.plist has an https `SUFeedURL`, a
+  `SUPublicEDKey`, daily checks on, automatic installation off, verification before
+  extraction and a signed feed required, and no Sparkle XPC-service keys or
+  `NSAppTransportSecurity` exceptions. With `EXPECT_UPDATES=true`, which the release
+  job sets for final versions, the key must be a real EdDSA key and the build version
+  a release version; otherwise those two are reported as information.
 - The signature verifies `--deep --strict`, and both executables carry the hardened
   runtime. That last one is a notarization prerequisite and is easier to lose than to
   notice: nothing complains at run time and the submission fails much later.
@@ -728,14 +955,22 @@ Three triggers, and they do different things:
 `publish-tap` only.
 
 `gate` (`ubuntu-latest`, `contents: read`) decides what is being released and under
-which tag, and creates nothing.
+which tag, and creates nothing. For a final version it also runs
+`scripts/require-sparkle-keys.sh`, which refuses while the committed public key is the
+placeholder or `SPARKLE_SIGNING_CONFIGURED` is not `true` (it reads the variable,
+never the secret), and records the current Latest release, which the release notes
+start from.
 
 `release` imports the certificate into a throwaway keychain, builds, refuses to
 continue unless the signature really is a Developer ID one, verifies the bundle
 against the tag through `EXPECT_VERSION`, tests, notarizes, staples, confirms
 Gatekeeper reports `source=Notarized Developer ID`, **then** creates the annotated
 tag, and attaches the zip plus its SHA-256 and the rendered cask to a GitHub
-release. The tag is created last on purpose: everything that could refuse the
+release. Every release it creates is a **prerelease**, final versions included, so
+Latest and the update feed do not move until the approval; release notes start from
+the Latest release the gate recorded, given explicitly because GitHub's own choice of
+start tag is not "the previous Latest". For a final version the bundle must also pass
+`verify-bundle.sh` with `EXPECT_UPDATES=true`. The tag is created last on purpose: everything that could refuse the
 release has already had its chance, so a tag only ever appears on a commit that
 produced a releasable bundle. On the VERSION-driven path the tag is additionally
 gated on notarization, because there the tag *is* the version number and spending it
@@ -746,11 +981,26 @@ a private key on the runner. A run summary names the release, the tag, the prere
 flag, the assets, the zip's SHA-256, and in one line whether the tap is going to
 change.
 
-`publish-tap` does nothing but copy one text file into `kairyu/homebrew-tap`, and it
-sits behind the `homebrew-tap` environment and its required reviewer: the job reaches
-*Waiting* and stays there until the owner approves it on the run page. It is skipped
-outright — with no prompt — for a prerelease (a hyphen in the version) or an
-unnotarized build. An absent `HOMEBREW_TAP_DEPLOY_KEY` degrades rather than fails:
+`publish-tap` (`macos-15`, because Sparkle's `sign_update` is a macOS binary) is
+everything that changes what other people get, and it sits behind the `homebrew-tap`
+environment and its required reviewer: the job reaches *Waiting* and stays there
+until the owner approves it on the run page. In order, it fetches the pinned Sparkle
+tools, signs and attaches the appcast and promotes the release to Latest
+(`scripts/publish-appcast.sh`, the only step that names `SPARKLE_ED_PRIVATE_KEY`),
+confirms that the live feed URL serves that appcast, and only then copies the cask
+into `kairyu/homebrew-tap`, so the tap never offers a version the in-app channel is
+not already serving.
+
+Every step is safe to re-run, and re-running the job is how a failure is recovered.
+An appcast already attached with the same bytes is not uploaded again (the output is
+reproducible: deterministic signatures, no timestamps), a release that is already
+Latest is not edited again, and if a newer release is already Latest the job changes
+nothing, skips the tap push and reports `superseded`, so a re-run of an older release
+never moves users backwards. The failure summary says whether the appcast was
+uploaded, the release promoted and the tap pushed.
+
+It is skipped outright, with no prompt, for a prerelease (a hyphen in the version) or
+an unnotarized build. An absent `HOMEBREW_TAP_DEPLOY_KEY` degrades rather than fails:
 the cask is already attached to the release, so the tap is simply left alone and the
 run summary says so.
 
@@ -764,6 +1014,10 @@ Secrets required:
 | `APPLE_API_KEY_ID` | its Key ID |
 | `APPLE_API_ISSUER_ID` | the issuer UUID |
 | `HOMEBREW_TAP_DEPLOY_KEY` | private half of an SSH deploy key with write access to the tap (optional) |
+| `SPARKLE_ED_PRIVATE_KEY` | base64 of the 32-byte Ed25519 seed that signs the appcast and the zip; preferably an environment secret of `homebrew-tap` (see [Setting up the signing key](#setting-up-the-signing-key)) |
+
+Plus one repository **variable**, `SPARKLE_SIGNING_CONFIGURED`, set to `true` once
+that secret is stored; the gate refuses final releases without it.
 
 `APPLE_CERT_PASSWORD` is only needed if the `.p12` was exported with one — an empty
 export password is a valid answer and the workflow treats a missing secret as such.
@@ -855,7 +1109,22 @@ files the sudo backend may have installed — `/etc/sudoers.d/anyway-connect`,
 `/usr/local/sbin/anyway-root-helper.sh`, `/usr/local/libexec/anyway-connect`. Moving
 the app to the Trash would leave a registered root daemon and a passwordless sudo
 rule behind, which is the sort of residue an uninstaller exists to prevent. `zap`
-additionally takes `~/.config/anyway-connect` and the preferences domain.
+additionally takes `~/.config/anyway-connect`, the preferences domain,
+`~/Library/Caches/me.kairyu.anywayconnect` (where Sparkle keeps downloaded updates)
+and `~/Library/HTTPStorages/me.kairyu.anywayconnect` (the URL session store that
+Sparkle's downloads and the public-IP lookup create).
+
+`auto_updates true` tells Homebrew the app updates itself (see [In-app
+updates](#in-app-updates)). With current Homebrew (checked against 7.0.11, where this
+is on by default unless `HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS` is set), a plain
+`brew upgrade` compares the installed bundle's own version with the tap's: it
+upgrades the cask when the bundle is older, and leaves it alone once the bundle is
+equal or newer. So once Sparkle has updated the app, brew does not reinstall it; if
+brew gets there first it upgrades as before, through the same uninstall guard, and
+Sparkle then finds nothing newer. `brew upgrade --greedy` always reinstalls. brew's
+own recorded version can lag the installed one, which is expected. `livecheck`
+follows GitHub's Latest release, so it reports the previous version until a new
+release's approval promotes it.
 
 ### Why uninstalling is guarded
 
@@ -969,7 +1238,55 @@ sh test/test-cask-guard.sh
 
 Renders the cask with `scripts/make-cask.sh`, checks it with `ruby -c`, and drives
 its uninstall guard against fake pid files and a fake `pgrep` through
-`test/cask-guard-harness.rb`. It touches nothing live.
+`test/cask-guard-harness.rb`, and that it declares `auto_updates true`. It touches
+nothing live.
+
+```
+sh test/test-sparkle-release.sh
+```
+
+The release side of in-app updates, which otherwise runs for real only after an
+approval: `release.yml`'s structure as parsed YAML (the signing secret named in exactly
+one step of `publish-tap`, nothing secret in the gate, Latest moved only in
+`publish-tap`, every release created as a prerelease, step order), the gate's "Find the
+previous release" step against a stub `gh`, the refusal table of
+`require-sparkle-keys.sh`, `sparkle-key.swift`, what `make-appcast.sh` accepts and
+refuses, and `publish-appcast.sh` against a recording stub `gh` for every re-run case.
+Keys are throwaway pairs in a temporary directory; nothing talks to GitHub except the
+download of the pinned Sparkle archive. CI's build matrix runs it.
+
+```
+sh test/sparkle-e2e/run.sh
+```
+
+A real update, end to end, on the local machine. **Local only**: it needs a Developer
+ID identity and a logged-in GUI session, so CI does not run it. It uses a stand-in
+app, `AnywayE2E.app` (bundle id `me.kairyu.anywayconnect.e2e`), built from
+`AnywayConnect/Updater.swift`, the real updater configuration, plus
+`test/sparkle-e2e/host.swift`, and nothing else. The real app cannot be used, because
+at launch it reads the real config, talks to the privileged daemon and polls the
+tunnel, and an update relaunches it outside any harness. The stand-in is embedded and
+signed with `scripts/sparkle.sh` exactly as `build-app.sh` does it, and reads a feed
+served by `python3 -m http.server` on `127.0.0.1:8743` only. Plain http is allowed in
+the stand-in's Info.plist only. The scenarios:
+
+- **E1:** a 1.0.0 host is offered 1.0.1 by the real `make-appcast.sh`, installs it and
+  relaunches. A child process detached the way openconnect is started survives, and
+  the old process is gone before the new one starts.
+- **E2:** a feed signed with another key is rejected and nothing is offered.
+- **E3:** an archive signed with another key is offered, then refused at install. The
+  log shows the Developer ID fallback failing because a zip is not code signed.
+- **E4:** feeds with release-candidate items offer nothing newer than a release, and a
+  feed with only the installed version offers nothing.
+- **E5, E6:** a development build and a build with the placeholder key make no request
+  in 15 seconds.
+- **E7:** a busy app postpones the relaunch.
+
+Everything lives under `/tmp/anyway-scratch/e2e`. The throwaway keys are made by
+`sparkle-key.swift`, never in the keychain. On exit the script stops what it started
+(each pid checked first), unregisters the stand-in from LaunchServices, deletes its
+defaults, caches and HTTP storage, and removes the scratch directories.
+`E2E_EVIDENCE_DIR=<dir>` keeps the results, logs and screenshots.
 
 There is no unit-test target for the AppKit code. Behaviour there is verified by
 compiling throwaway harnesses against the real sources: copy every file in

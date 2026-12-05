@@ -119,6 +119,33 @@ SHORT_VERSION=$(printf '%s' "$VERSION" | sed -n 's/^\([0-9][0-9.]*\)\(-.*\)\{0,1
 [ -n "$SHORT_VERSION" ] || SHORT_VERSION="0.0.0"
 
 echo "Building $FINAL (signing: $SIGN_MODE, version: $SHORT_VERSION, build: $VERSION, target: $TARGET)"
+
+# --- Sparkle (in-app updates) ------------------------------------------------
+# The pin, the download and the embedding live in scripts/sparkle.sh, which the
+# release job and the tests share, so they cannot disagree about what is trusted.
+. scripts/sparkle.sh
+
+# One trap for both temporary directories, installed before either exists. The
+# ${VAR:+…} form keeps rm from being handed an empty operand while one is unset.
+ICON_TMP=
+SPARKLE_TREE=
+trap 'rm -rf ${ICON_TMP:+"$ICON_TMP"} ${SPARKLE_TREE:+"$SPARKLE_TREE"}' EXIT
+
+# Fails closed: an archive that does not match its SHA-256 pin stops the build.
+SPARKLE_TREE=$(sparkle_fetch) || exit 1
+PUBKEY=$(sparkle_public_key) || exit 1
+
+# Information only. A placeholder key or a development version is not a build error:
+# every build embeds and signs Sparkle the same way, and the app itself decides at
+# launch whether to start the updater (only a release version with a real key does).
+if ! sparkle_version_is_release "$VERSION"; then
+    echo "  updates: disabled in this build (version $VERSION is not a release)"
+elif ! sparkle_key_is_real "$PUBKEY"; then
+    echo "  updates: disabled in this build (placeholder public key)"
+else
+    echo "  updates: enabled"
+fi
+
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Library/LaunchDaemons"
 
@@ -138,6 +165,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>${MIN_OS}</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
+$(sparkle_plist_keys "$SPARKLE_FEED_URL" "$PUBKEY")
 </dict>
 </plist>
 PLIST
@@ -174,9 +202,14 @@ echo "  compiling $HELPER_BIN"
 
 # --- Compile the app ---------------------------------------------------------
 echo "  compiling $BIN"
+# Sparkle is linked from the verified tree and found at run time in the bundle's
+# Contents/Frameworks through the rpath. Only the app links it; the root daemon and
+# the icon generator do not.
 /usr/bin/swiftc -O \
     -target "$TARGET" \
     -framework AppKit -framework Foundation -framework ServiceManagement \
+    -F "$SPARKLE_TREE" -framework Sparkle \
+    -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
     -o "$APP/Contents/MacOS/$BIN" \
     "$SRC_DIR/Config.swift" \
     "$SRC_DIR/PrivilegedProtocol.swift" \
@@ -202,7 +235,6 @@ echo "  compiling $BIN"
 # still appeared blank in Finder while looking correct in its own windows.
 echo "  drawing $BIN.icns"
 ICON_TMP=$(mktemp -d)
-trap 'rm -rf "$ICON_TMP"' EXIT
 /usr/bin/swiftc -O \
     -target "$TARGET" \
     -framework AppKit -framework Foundation \
@@ -304,18 +336,51 @@ else
     echo "           brew install openconnect, or set VPNC_SCRIPT_SRC=/path/to/vpnc-script" >&2
 fi
 
+# --- Embed Sparkle -----------------------------------------------------------
+# Into Contents/Frameworks, without its XPC services (this app is not sandboxed).
+sparkle_embed "$APP" "$SPARKLE_TREE" || exit 1
+
 # --- Sign inner-to-outer -----------------------------------------------------
 # The daemon is signed first so the app's signature seals an already-signed
 # binary. --options runtime (hardened runtime) is required for notarization.
+# Sparkle's nested code comes next, for the same reason, and with the same identity:
+# hardened runtime's library validation only lets the app load a framework signed by
+# its own team.
 echo "  signing $HELPER_BIN"
 codesign --force --timestamp --options runtime \
     --identifier "$HELPER_LABEL" \
     --sign "$SIGN_ID" "$APP/Contents/MacOS/$HELPER_BIN" 2>&1 |
     grep -v "replacing existing signature" || true
 
+sparkle_sign "$APP" "$SIGN_ID" || exit 1
+
+# An ad-hoc signature has no Team ID, and library validation refuses any non-system
+# library whose Team ID differs from the process's — "not set" included — so an
+# ad-hoc build with hardened runtime aborts at launch with dyld's "mapping process and
+# mapped file (non-platform) have different Team IDs" as soon as it maps Sparkle.
+# Ad-hoc builds (every CI matrix build, any machine without a Developer ID) therefore
+# disable library validation, which is also what Sparkle's setup guide suggests for
+# debug builds. Developer ID builds carry no entitlements, as before; an ad-hoc build
+# can be neither notarized nor updated, and verify-bundle.sh fails a Developer ID
+# bundle that carries this entitlement, so it never reaches a distributed build.
+ADHOC_ENTITLEMENTS=
+if [ "$SIGN_MODE" = "adhoc" ]; then
+    ADHOC_ENTITLEMENTS="$ICON_TMP/adhoc-library-validation.entitlements"
+    cat > "$ADHOC_ENTITLEMENTS" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.cs.disable-library-validation</key><true/>
+</dict>
+</plist>
+PLIST
+fi
+
 echo "  signing $APP"
 codesign --force --timestamp --options runtime \
     --identifier "$APP_ID" \
+    ${ADHOC_ENTITLEMENTS:+--entitlements "$ADHOC_ENTITLEMENTS"} \
     --sign "$SIGN_ID" "$APP" 2>&1 |
     grep -v "replacing existing signature" || true
 

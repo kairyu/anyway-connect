@@ -65,9 +65,16 @@ fi
 
 # A guard that cannot abort is decoration. The declarative *_steps DSL Homebrew is
 # steering casks towards has no way to raise, which is why this stanza stays legacy.
-if grep -q 'raise Cask::CaskError' "$CASK"
+if grep -q 'raise ::Cask::CaskError' "$CASK"
 then ok
-else bad "the guard no longer raises — it cannot stop an uninstall"
+else bad "the guard no longer raises ::Cask::CaskError — it cannot stop an uninstall cleanly"
+fi
+
+# Unqualified, the name resolves to Cask::Cask::CaskError inside brew and the refusal
+# turns into "uninitialized constant". That is how 1.0.5 shipped.
+if grep -qE 'raise Cask::CaskError|rescue Cask::CaskError' "$CASK"
+then bad "the cask names Cask::CaskError unqualified, which brew resolves to Cask::Cask::CaskError"
+else ok
 fi
 
 # The app updates itself with Sparkle, and this is what keeps brew from reinstalling it

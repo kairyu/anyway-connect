@@ -70,6 +70,12 @@ then ok
 else bad "the guard no longer raises — it cannot stop an uninstall"
 fi
 
+# The app updates itself with Sparkle, and this is what keeps brew from reinstalling it
+# over a copy that already has.
+if grep -q '^  auto_updates true$' "$CASK"
+then ok
+else bad "rendered cask lacks auto_updates true"
+fi
 note "--- guard behaviour ---"
 if ruby "$DIR/cask-guard-harness.rb" "$CASK"; then
     # The harness prints and accounts for its own cases; roll its verdict in as one.

@@ -150,8 +150,8 @@ private final class CappedFetch: NSObject, URLSessionDataDelegate {
 /// - Never while the setting is off. Every path into a request goes through
 ///   `start()`, which checks it first.
 /// - Never on the status poll. A lookup happens after a connect or disconnect the
-///   app performed, when the menu opens on a result over a minute old, and when the
-///   setting is switched on. That is all.
+///   app performed, when the menu opens on a result over a minute old, when the
+///   setting is switched on, and when the user picks "Refresh status". That is all.
 /// - At most one request in flight. A lookup asked for while one is running is
 ///   remembered and started when it finishes, not run alongside it.
 /// - A result that belongs to a superseded network is thrown away. Every network
@@ -222,6 +222,15 @@ final class PublicIPMonitor {
     /// one there is has gone stale.
     func menuWillOpen() {
         if let t = finishedAt, now().timeIntervalSince(t) <= Self.maxAge { return }
+        start()
+    }
+
+    /// The user picked "Refresh status": look again now, however recent the result.
+    /// The only way to catch a network change the app did not drive (a Wi-Fi switch,
+    /// a wake) inside `maxAge`. The address shown stays until the answer lands, and a
+    /// lookup already running for the current network is left to finish rather than
+    /// joined by a second. Only for the menu item, never for the status poll.
+    func refreshRequested() {
         start()
     }
 

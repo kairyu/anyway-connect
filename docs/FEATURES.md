@@ -120,13 +120,21 @@ When it looks:
 - once after a connect completes, and once after a disconnect completes;
 - when the menu opens, if there is no result yet or the last one is over 60
   seconds old;
-- when the setting is switched on.
+- when the setting is switched on;
+- when you pick **Refresh status**, however recent the last result. The address
+  shown stays until the new answer arrives.
 
 It never looks on the 8-second status poll. At most one request is in flight, and
 an answer that arrives after a newer connect or disconnect has started is
 discarded, so the menu cannot show the previous network's address. If the poll
 notices the tunnel change by itself (a drop, say), the old address is cleared and
-the next menu open looks again.
+the next menu open looks again. An answer that arrives while the menu is open
+updates the row in place.
+
+A network change the app does not drive, such as switching Wi-Fi or waking from
+sleep with the tunnel down, is not noticed by itself: for up to 60 seconds after
+the last answer, opening the menu still shows the previous address. Use **Refresh
+status** to look again at once.
 
 The address is the one Cloudflare sees. With split routing, destinations that
 bypass the tunnel go out directly and may see a different address.

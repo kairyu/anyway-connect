@@ -31,6 +31,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Finds the row in a menu that is already open, so a lookup landing while the
     /// user is looking at it updates in place.
     private static let publicIPTag = 0x1919
+    /// The top-level menu on screen, if any. Not necessarily `statusItem.menu`, which a
+    /// connect or disconnect completing replaces while the menu is open. Weak: AppKit
+    /// holds the menu while it is open.
+    private weak var openMenu: NSMenu?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -327,10 +331,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if publicIP.syncSetting() { rebuildMenu() }
     }
 
-    /// A lookup landed. Retitle the row in the menu that is already attached — it may
-    /// be open on screen — instead of swapping in a new menu underneath the user.
+    /// A lookup landed. Retitle the row in place instead of swapping in a new menu
+    /// underneath the user: in the attached menu, and in the one open on screen. They
+    /// differ when a connect or disconnect completes with the menu open: its refresh()
+    /// attaches a new menu while the old one stays on screen, and the lookup that
+    /// follows would otherwise only reach the new one.
     private func publicIPDidChange() {
         statusItem.menu?.item(withTag: Self.publicIPTag)?.title = publicIP.title
+        openMenu?.item(withTag: Self.publicIPTag)?.title = publicIP.title
         if dockFallbackEngaged { installFallbackMainMenu() }
     }
 
@@ -910,7 +918,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return options
     }
 
-    @objc func doRefresh() { refresh() }
+    /// The "Refresh status" item. Unlike the 8s poll, which also calls refresh(), this
+    /// is the user asking, so it looks the public IP up again as well.
+    @objc func doRefresh() {
+        refresh()
+        publicIP.refreshRequested()
+    }
     @objc func checkForUpdatesMenu(_ sender: NSMenuItem) { updater?.checkForUpdates() }
 
     /// "Check for Updates…" (or "Update Available: X…"), only in builds that update.
@@ -968,7 +981,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let p = profile { addDisabled(menu, "Profile: \(p.name)", sym("folder")) }
         if case let .connected(_, host) = state { addDisabled(menu, host, sym("network")) }
         // Building the menu only reads the last result. Lookups are started by
-        // menuWillOpen(_:) and by connect/disconnect completing, never from here,
+        // menuWillOpen(_:), doRefresh() and connect/disconnect completing, never from here,
         // because this runs on every 8s status poll.
         if publicIP.isShown {
             addDisabled(menu, publicIP.title, sym("globe")).tag = Self.publicIPTag
@@ -1284,6 +1297,11 @@ extension AppDelegate: NSMenuDelegate {
     /// a minute old (or none at all). The submenus have no delegate, so only the top
     /// level gets here.
     func menuWillOpen(_ menu: NSMenu) {
+        openMenu = menu
         publicIP.menuWillOpen()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        if openMenu === menu { openMenu = nil }
     }
 }

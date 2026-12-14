@@ -378,7 +378,11 @@ address the interface had when it was added. Private Wi-Fi Address rotation
 hands out a new address on almost every return, so traffic through the stale
 copy failed with errno 49 — the router included — until it was deleted by hand.
 The drain that runs before each on-link add still removes a copy an older
-version left, the next time that subnet is connected on. Exception routes
+version left, the next time that subnet is connected on; to remove one by hand,
+use your own subnet and interface in
+`sudo route -n delete -net 10.0.1.0/24 -ifscope en0`. After upgrading from
+1.0.2 or earlier, **Settings ▸ General ▸ Privileged helper ▸ Update** replaces
+the root-owned `route-wrapper.sh` that still adds the copy. Exception routes
 reached through a router are still added in both the plain and the `-ifscope`
 form, and disconnect withdraws both.
 
@@ -482,6 +486,20 @@ Remaining arguments — protocol, host, fingerprint, resolve, exception routes,
 pids, gateway — are validated against strict patterns, and the host is passed
 after `--` so it can never be read as an option.
 
+To install the sudoers path from a terminal instead of from Settings:
+
+```
+sudo ./scripts/install-privileged.sh
+```
+
+Once the daemon works, the sudo grant can be removed. Leave
+`/usr/local/libexec/anyway-connect/` in place, because the daemon uses it too:
+
+```
+sudo rm /etc/sudoers.d/anyway-connect
+sudo rm /usr/local/sbin/anyway-root-helper.sh
+```
+
 ## The session cookie
 
 The cookie is a reusable credential for the life of the session, so it stays off
@@ -565,7 +583,8 @@ Details worth keeping:
 
 ## Config
 
-`~/.config/anyway-connect/config.json`. `config/config.sample.json` documents the
+`~/.config/anyway-connect/config.json`. A fresh install ships zero profiles and
+writes no file until you change something. `config/config.sample.json` documents the
 current schema (version 2) if you would rather hand-write a profile; it is a
 reference only and the app never installs it.
 

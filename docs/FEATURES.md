@@ -17,6 +17,7 @@ and why, in the places where the reasoning is not obvious from the outside.
 - [Only one copy runs at a time](#only-one-copy-runs-at-a-time)
 - [Icons](#icons)
 - [Config](#config)
+- [AI assistants (MCP)](#ai-assistants-mcp)
 - [In-app updates](#in-app-updates)
 - [Build pipeline](#build-pipeline)
 - [CI and releases](#ci-and-releases)
@@ -175,7 +176,7 @@ drift apart.
 
 ## Settings
 
-Three panes: **General**, **Profiles**, **Logs**.
+Four panes: **General**, **Profiles**, **AI Assistants**, **Logs**.
 
 ### General
 
@@ -196,9 +197,10 @@ Login Items…" stays visible in every state: macOS can switch a background item
 off without telling the app, so the route to the toggle must not depend on the
 app having noticed.
 
-The status line also says which path connects will actually take — daemon,
-sudoers helper, or an interactive `sudo` prompt — so the effect of installing (or
-not) is visible rather than implied.
+The status line also says which path connects will actually take — the privileged
+daemon, the root helper, or an interactive `sudo` prompt — so the effect of installing
+(or not) is visible rather than implied. MCP `get_status` reports the same path from
+the same function.
 
 ### Profiles
 
@@ -214,6 +216,38 @@ A fresh install ships **zero** profiles and writes no config file until you
 change something. An earlier version seeded an "Example" profile pointing at
 `vpn.example.com`, which was worse than nothing — useless, and undeletable while
 the pane insisted on keeping at least one profile.
+
+### AI Assistants
+
+| Part | Notes |
+| --- | --- |
+| MCP server | "Allow AI assistants to control AnywayConnect", off by default (`general.mcpEnabled`; this checkbox writes only that value), with a **?** whose popover explains the rest: local socket only, the first-use prompt, that the list is a consent record which does not stop software already running as you, and that turning it off removes the socket and keeps the answers. Beneath it one grey line gives the state: "Off.", "On, local only.", "Couldn't start: …", or that the build is ad-hoc signed. |
+| Show Config… | Opens a sheet on the Settings window. **Client:** chooses Kiro, Claude Desktop, Claude Code, Cursor, VS Code or Codex CLI; a grey line says where the snippet goes (a file path, or "Run in Terminal"); a read-only, selectable monospaced code area shows the snippet with this bundle's `Contents/MacOS/anyway-mcp`; **Copy** puts exactly that text on the clipboard as a plain string and reads "Copied" for 1.5 s; **Done** (Return or Escape) closes it. The last client is remembered in the app's defaults (`MCPConfigLastClient`), not `config.json`; the default is Kiro. Disabled, with a tooltip, when the helper is missing or the app is running translocated. |
+| Apps | Every app that has asked, newest first: **App** (its name, with the identity beneath in small grey type: `<team> · <signing identifier>`, `no team · <identifier>`, or "unsigned, identified by path"; the tooltip adds the executable's full path), **Decision** (Allowed / Not allowed) and **Date**. "No apps have asked yet." when empty. |
+| Remove, Remove All | Right-aligned under the list. **Remove** forgets the selected app; **Remove All** forgets every answer, with no confirmation (undoing it costs one prompt per app). Removing means "ask again next time". If the file cannot be written, the change holds for this run and a red hint beside the buttons says "Couldn't save the list: …". |
+
+The pane uses General's layout and width: the same right-aligned label column (sized to
+General's widest label), one 400 pt control column, and no paragraphs of text.
+Everything shown comes from the store file, so it is treated as untrusted text: line
+breaks, control and bidi characters are flattened and each value is clipped. In an
+ad-hoc build the checkbox, Show Config…, Remove and Remove All are disabled and the
+list says why. See [Approval](#approval-which-apps-may-use-it).
+
+The snippets come from `MCPClientConfig.swift`, a pure function of the client and the
+helper path (Foundation only, so the unit harness covers it). JSON is built with
+`JSONSerialization` (pretty-printed, sorted keys), the TOML string escapes backslashes,
+quotes and control characters, and the Claude Code command single-quotes a path that
+holds anything a shell treats specially. The formats follow each client's docs:
+[Kiro](https://kiro.dev/docs/mcp/configuration/),
+[Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers),
+[Claude Code](https://code.claude.com/docs/en/mcp),
+[Cursor](https://docs.grok.com/build/agents-window/mcp),
+[VS Code](https://code.visualstudio.com/docs/copilot/reference/mcp-configuration)
+(the portable `mcpServers` format in `~/.copilot/mcp-config.json`; VS Code now calls
+the `servers` format in `.vscode/mcp.json` deprecated for new servers) and
+[Codex CLI](https://learn.chatgpt.com/docs/extend/mcp?surface=cli). The code area's
+font steps down from 12 pt to 10 pt until the longest snippet fits inside the
+Settings window; a longer path widens the sheet, and past 760 pt it scrolls sideways.
 
 ### Logs
 
@@ -538,6 +572,272 @@ reference only and the app never installs it.
 State lives alongside it in `~/.config/anyway-connect/state/`: the tunnel log, the
 instance lock, and any transient cookie file.
 
+## AI assistants (MCP)
+
+`Contents/MacOS/anyway-mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
+server that an AI client launches over stdio. It is a thin bridge: it reads no config,
+runs no VPN logic and never launches the app. Each tool call becomes one request over a
+Unix socket to the running app, which runs it through the same functions the menu
+calls, so busy guards, watchdogs and notifications are the menu's. Off by default
+(**Settings ▸ AI Assistants**, `general.mcpEnabled`); off means the app
+creates no socket. Every tool call also needs the user's approval of the app that
+started the helper; see [Approval](#approval-which-apps-may-use-it).
+
+### Tools
+
+| Tool | Arguments | readOnly | destructive | idempotent | openWorld | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| `get_status` | none | yes | no | yes | no | `state` (disconnected, connecting, connected, disconnecting), `endpoint` {key, label, host} or null, `profile`, `public_ip` {status, ip, country}, `privileged_helper` {method, ready, detail}, `app_version`, `app_build` |
+| `list_endpoints` | none | yes | no | yes | no | `profile` (the active one's name), the active profile's `endpoints` (key, label, favorite, current) and all `profiles` as {id, name, active, endpoint_count}, exactly one active. Hosts are left out. |
+| `switch_profile` | `profile`: id or exact name, 1–200 characters | no | no | yes | no | `changed`, `profile` {id, name, endpoint_count} (the now-active one), `message` |
+| `connect` | `endpoint`: key or exact label, 1–200 characters | no | yes | no | yes | `started`, `action` (connect or switch), `endpoint`, `message`; or `already_connected` |
+| `disconnect` | none | no | yes | yes | no | `stopping`, `message` |
+| `refresh_public_ip` | none | yes | no | yes | yes | `public_ip`, as the menu's Refresh status looks it up |
+| `get_logs` | `lines`: 1–500, default 50 | yes | no | yes | no | `lines` (oldest first), `returned`, `redactions`, `truncated` |
+
+`privileged_helper` names only the method connects use now, the one the General
+pane's "Currently:" line names: `method` is `daemon`, `root_helper` or `none`, and
+`ready` is false only for `none`, where connects fall back to a `sudo` prompt. The
+unused alternative is not listed, so it cannot be mistaken for a fault. `detail` is
+present only when not ready and says what to do:
+
+```
+{"method": "daemon", "ready": true}
+{"method": "none", "ready": false,
+ "detail": "The privileged daemon is waiting for approval, so connects fall back to a sudo prompt. Allow AnywayConnect in System Settings > General > Login Items & Extensions."}
+```
+
+Every tool has an `inputSchema` and `outputSchema` with `additionalProperties: false`.
+A failed call is a result with `isError: true`, a text `"<code>: <message>"` and no
+`structuredContent`. Codes: `busy`, `no_profile`, `not_found`, `ambiguous`, `disabled`,
+`rate_limited`, `timeout`, `invalid`. The three approval codes, `approval_pending`,
+`approval_declined` and `host_unknown`, are passed through as the app's sentence alone,
+without the `code:` prefix.
+
+`connect` returns at once with "Complete sign-in in your browser, then poll get_status
+until state is connected", because SSO happens in the browser. It refuses while the app
+is busy. The selector is matched exactly and case-sensitively against the active
+profile, keys first, then labels; two endpoints with the same label give `ambiguous`,
+and an endpoint in another profile gives `not_found` naming that profile (switch to it
+with `switch_profile` first). Connecting to the endpoint already in use returns
+`already_connected` instead of reconnecting, unlike clicking it in the menu, so an
+assistant that retries cannot drop a working tunnel. `connect` while connected switches
+through the menu's own switch path and drops the current tunnel first; both it and
+`disconnect` carry `destructiveHint: true`, which is what makes clients ask before
+running them. An app-side confirmation was considered and left out: an alert from a menu
+bar app either sits unfocused behind the user's window or steals focus, and an
+actionable notification would need a move to `UNUserNotificationCenter`. Each accepted
+action is logged (`AnywayConnect MCP: action …`) and raises the menu's usual
+notification.
+
+`switch_profile` runs the menu's own Profile switch (`AppDelegate.activateProfile`, which
+the menu item calls too): it saves the new active profile, refreshes the menu and posts
+"Active profile: <name>". The selector is matched like `connect`'s: an id first, then an
+exact, case-sensitive name; two profiles with that name give `ambiguous` listing their
+ids, and no match gives `not_found` listing the profiles. Switching to the profile that
+is already active returns `changed: false` and does nothing. It is allowed while the app
+is busy connecting or disconnecting, because the menu's Profile items are too: a switch
+never touches the tunnel, it only changes which endpoints the menu and the next `connect`
+use. A tunnel that is up stays up on its endpoint, and `get_status` keeps reporting that
+endpoint with its own label and host even though it now belongs to an inactive profile
+(keys are unique only within a profile, so the endpoint is matched by key and host).
+There are no tools to create, edit or delete profiles or endpoints; that stays in
+Settings.
+
+### Protocol
+
+Hand-written, dual-era, per the 2026-07-28 specification
+([versioning](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning),
+[server/discover](https://modelcontextprotocol.io/specification/2026-07-28/server/discover),
+[tools](https://modelcontextprotocol.io/specification/2026-07-28/server/tools)), with
+the legacy handshake of
+[2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
+that clients still send. One rule decides the era of each request: it is **modern** if
+and only if `params._meta` is an object holding `io.modelcontextprotocol/protocolVersion`.
+
+- Modern (`2026-07-28`): `server/discover`, `tools/list`, `tools/call`, served
+  statelessly with `resultType: "complete"`. Any other version gives `-32022` with
+  `data.supported` = `["2026-07-28", "2025-11-25", "2025-06-18"]` (the legacy ones are
+  reached through `initialize`); a missing `clientCapabilities` gives `-32602`; `ping`
+  and `initialize` give `-32601`. A modern request after `initialize` is still modern.
+- Legacy (`2025-11-25`, `2025-06-18`): `initialize` (answered with the requested legacy
+  version, or `2025-11-25`), `notifications/initialized`, `ping`, then `tools/list` and
+  `tools/call`, which need a prior `initialize`. Other `_meta` keys such as
+  `progressToken`, and a `_meta` that is not an object, are ignored, so a legacy client
+  is never mistaken for a malformed modern one.
+
+Notifications and responses from the client never get a reply. Batches, a non-object
+message, a bad `id` (null, a float, a bool, beyond 64 bits) and lines over 64 KiB give
+`-32600`; invalid JSON gives `-32700`. Unknown tools and malformed `arguments` give
+`-32602`; arguments that fail validation give an `isError` result naming the field. The
+official Swift SDK was not used: this project builds with bare `swiftc` and no SwiftPM,
+and its dependencies would each need pinning like Sparkle.
+
+### The socket and who may use it
+
+`~/Library/Application Support/<app id>/mcp/mcp.sock`, `AF_UNIX` only; nothing listens
+on TCP or UDP. The home folder comes from the password database, never from `$HOME`,
+which the client could set. The app creates the folder `0700` (repairing group or other
+bits, refusing a symlink or another owner) and the socket `0600`; a live socket from
+another copy of the app is left alone, a stale one is replaced, and on quit the app
+removes only its own.
+
+Both ends check each other on every connection:
+
+1. `getpeereid`: the peer runs as the same user.
+2. `LOCAL_PEERTOKEN`: the peer's audit token, which names the process race-free.
+3. `SecCodeCopyGuestWithAttributes` then `SecCodeCheckValidity` against
+   `anchor apple generic and identifier "<app id>.mcp" and certificate leaf[subject.OU] = "<team>"`
+   (the app checking the helper), or the same with `"<app id>"` (the helper checking
+   the app). Identifier and team are read from each side's own signature, never
+   hardcoded.
+
+Any step that cannot run refuses the connection. An ad-hoc build has no team, so its app
+never opens the socket and its helper answers every call with "isn't signed with a
+Developer ID". A helper process whose executable was replaced on disk, as an update
+does, is refused (`errSecCSStaticCodeChanged`) and told to restart. Verified on macOS 27
+only; on a release without `LOCAL_PEERTOKEN` the helper says peer verification is
+unavailable.
+
+Requests are one JSON line, `{"v":1,"op":…,"args":{…}}`, with exactly those keys, at most
+16 KiB, read against a 2-second deadline. The app validates the arguments with the same
+`MCPArgs` code the helper uses. At most four connections are in flight, and at most 20
+approved requests are served per 10 seconds. The helper waits up to 40 seconds for a
+reply: 2 to read the request, 25 for an approval prompt and 10 for the action.
+
+### Approval: which apps may use it
+
+The checks above prove the peer is our helper, but any process running as you can start
+that helper. So the app also asks who started it. The helper's live **parent** process
+is the AI assistant host (Kiro, Claude Desktop, a script), and every tool call, the
+read-only ones included, is refused until the user has allowed that host. `initialize`,
+`tools/list` and `ping` never reach the app, so a client can always list the tools. The
+model is the one kairyu/annotate ships (its ADR 0017, `PeerAuthority`,
+`HostApprovalStore`, `HostApprovalPrompt`), adapted as noted below.
+
+**Who the host is** (`MCPHostIdentity.swift`, on every connection, 3 to 22 ms). From the
+helper's audit token: `sysctl(KERN_PROC_PID)` gives its start time and parent pid; the
+token must still resolve afterwards (so the read described this helper, not a successor
+with a recycled pid); a parent pid of 1 or less means the host has exited. The parent
+must not have started after the helper, and its start time must be unchanged after its
+signature has been read, which is the defence against a recycled parent pid, since the
+parent has no public generation number. `SecCodeCopyGuestWithAttributes` by pid then
+gives its identifier, team and designated requirement. If it satisfies
+`anchor apple generic` it is **signed**: its key is `v1:team:<TEAM>:<identifier>`
+(or `v1:id:<identifier>` without a team, as for Apple's own binaries), and the record
+keeps its own designated requirement, which must still be satisfied by the live parent.
+Otherwise it is **unsigned**, keyed `v1:path:<path>` by the kernel's path to its
+executable. Flags are always `[]`, never revocation checks that could reach the network.
+
+What real hosts look like (read-only, 2026-12-14): Kiro 1.7.25 starts stdio servers
+directly from its `Kiro Helper (Plugin)` processes, so the parent is
+`dev.kiro.desktop.com.github.Electron.helper.Plugin`, team `94KV3E626L`, shown as
+"Kiro"; its requirement carries no version or cdhash, so updates keep the answer.
+Claude Desktop 1.11847.5 was not running; its candidates (`Claude`, its helper apps and
+`Contents/Helpers/disclaimer`) are all signed by team `Q6L2SF6YDW`.
+
+**Unsigned hosts** are those not signed by an Apple-issued identity: ad-hoc,
+linker-signed (every `swiftc`, Go or Rust binary, every Homebrew bottle), self-signed or
+enterprise certificates, or none. They can be approved, and are identified by path,
+which the prompt and the list say ("unsigned, identified by path"). The path is the
+real, versioned one (symlinks resolved), so after an upgrade that changes it (for
+example `brew upgrade node`) AnywayConnect asks again; remove the old entry from the
+list. Whatever executable sits at that path later gets the same answer: a reinstall,
+or another program overwriting it. The cdhash is deliberately not part of the key,
+since it would ask again after every rebuild and replacing the file is no harder than
+editing the store.
+
+**The store** is `approved-hosts.json`, mode `0600`, beside the socket in the `0700`
+folder (tests pass a scratch path). Not the keychain: annotate measured that a
+foreign-signed binary could overwrite a keychain item silently, and a foreign read
+blocked on a prompt. Version 1 holds `hosts`, each with exactly `key`, `kind`, `decision`
+(allowed or declined), `decidedAt`, `name`, `path`, and for signed hosts `identifier`,
+`team` and `requirement`. It is read once at launch with `O_NOFOLLOW|O_NONBLOCK` and
+checked on the descriptor, and **any** of these reads as empty, which means "ask
+again": absent, a symlink, not a regular file (a FIFO cannot hang the read), another
+owner, any group or other permission bit, over 1 MiB, not JSON, other top-level keys, a
+version other than the integer 1, over 1000 records, a record with missing, extra or
+mistyped fields, a bad path, identifier, team or requirement, a key that does not match
+its own fields, or a duplicate key. Nothing unreadable ever becomes an allow. The stored
+requirement is only compared with the one read from the live parent, never compiled.
+Writes go to a `0600` temporary file in the checked folder, `fsync`, then `rename`, all
+through the folder's descriptor; a failed write leaves the old file and keeps the answer
+in memory for the run. After launch the in-memory list is the truth and every write
+writes all of it, so a failed write cannot bring back a removed entry. Turning the
+setting off keeps the file.
+
+**The prompt.** The first call from an unknown host (or one whose stored requirement no
+longer matches) opens a panel: "“Kiro” wants to control AnywayConnect", what the tools
+can do, the identity line ("Signed by team … as …", "Signed as … (no team ID)", or
+"Unsigned, identified by path. Whatever program is at this path later gets the same
+answer."), the path, a warning for shells and interpreters ("Allowing it allows
+everything it runs, now and later"), and where to change the answer. **Allow** and
+**Don't Allow** are both remembered. Return, the initial focus and Escape all mean Don't
+Allow, there is no close button, and Allow stays disabled for one second after the panel
+appears, because the asking process chooses that moment. The app brings itself forward
+for it. The call waits on a worker thread, never on main, for up to 25 seconds; calls
+from the same host share one prompt. At most 3 prompts are open and 2 calls wait at
+once; beyond that a call gets `approval_pending` at once, though a new host is still
+asked.
+
+| Code | When | Text (shortened) |
+| --- | --- | --- |
+| `approval_pending` | no answer within 25 s, or no free waiting slot | Waiting for approval in AnywayConnect. It is asking whether “Kiro” may control it; answer the prompt there, then call this tool again. |
+| `approval_pending` | 3 prompts already open | AnywayConnect is already asking about other apps… |
+| `approval_declined` | stored Don't Allow | AnywayConnect is set to not allow “Kiro” (answered Don't Allow on 2026-12-14). To change this, open AnywayConnect's Settings ▸ AI Assistants, remove “Kiro” from the list, and call this tool again… |
+| `host_unknown` | the parent has gone | …because that process is no longer running. Restart the MCP server in your AI client. |
+| `host_unknown` | the parent's code changed on disk (`-67034`) | …its code changed on disk while it was running (for example, after an update). Restart that app… |
+| `host_unknown` | any other signature failure | …couldn't verify the code signature … (status N), so it refused the request. |
+
+Turning the setting off while a prompt is open closes it unanswered and the waiting
+call gets the usual "turn it on" error. The audit line of each action names the host's
+key.
+
+**Residual risk.** This is a record of your consent and makes first use by a new app
+visible. It does not defend against malware running as you. Approval stops a same-user
+process from getting silent control by running the helper directly, unless it starts the
+helper through an approved host or execs into an approved host's binary; both are easy
+for code that already runs as you.
+
+- Kiro 1.7.25 ships with Electron's RunAsNode fuse on (fuse wire `101100011`: RunAsNode,
+  `NODE_OPTIONS` and `--inspect` on), so any local process can run
+  `ELECTRON_RUN_AS_NODE=1 ".../Kiro Helper (Plugin)" -e "…spawn('<anyway-mcp>')…"`. The
+  parent is then genuinely Kiro's helper, every check passes, and no prompt appears.
+  Claude 1.11847.5 has those fuses off (`010011011`), but `disclaimer`, if it is the
+  parent, is a plain spawn-and-wait launcher anyone can run.
+- Exec into an approved binary works for every signed host: start the helper, then
+  `execve` into the approved executable. Its pid and start time survive the exec, and no
+  public kernel interface exposes an exec generation.
+- Any same-user process can edit `approved-hosts.json`. A forged allow for a signed key
+  only helps code that really carries that identity, because the requirement is
+  compared with the live one. For an unsigned path key, planting the entry and the file
+  together gives silent access after the next launch.
+- The name in the prompt is a hint and can be faked; the identity line is what to trust.
+- Prompt injection that steers an approved agent, and a compromised host, are not
+  addressed.
+
+The setting is still off by default, connects still need browser sign-in, and code
+running as you can already edit `config.json` and reach the network itself.
+
+Different from annotate: the call waits for the answer instead of being refused first;
+unsigned hosts are keyed by path rather than pinned by cdhash; the parent is resolved on
+every connection with no cache; the store is read through `O_NOFOLLOW|O_NONBLOCK` and
+`fstat` rather than `lstat` then a read; there is no close button and Allow is delayed
+by a second; Remove for the selected app as well as Remove All.
+
+### Logs
+
+`get_logs` reads at most the last 512 KiB of `~/.config/anyway-connect/state/openconnect.log`
+and redacts each line in the app, so a secret never crosses the socket. The app writes
+only the cookie's length (`COOKIE=<N bytes>`) and phase-1 output never reaches the file,
+but every line is treated as if it might hold a secret anyway. In order: `Cookie:` and
+`Set-Cookie:` headers, `Authorization:` headers and bearer tokens, `COOKIE=…` to the end
+of the line (except the app's own `COOKIE=<N bytes>`), named session values (`webvpn…`,
+`strapkey`, `DSID`, `SAMLResponse`, `password`, and others), URL query strings, runs of
+40 or more base64url or hex characters (long fingerprints included), and control
+characters other than tab. Each line is cut to 1000 bytes and the whole reply to 512 KiB.
+Internal host names and addresses are kept; the Logs pane shows them too.
+
 ## In-app updates
 
 Release builds update themselves with [Sparkle](https://sparkle-project.org) 2,
@@ -755,7 +1055,12 @@ Two known limits:
   apps only. The build prints one `updates:` line saying whether this build will
   update (see [Which builds update](#which-builds-update)); that is information, not
   an error.
-- Signing is inner-to-outer with the hardened runtime: the daemon, then Sparkle's
+- **The MCP helper**, `Contents/MacOS/anyway-mcp`, compiled from
+  `PrivilegedProtocol.swift`, `MCPWire.swift` and `AnywayConnectMCP/` with Foundation
+  and Security only, and signed `${APP_ID}.mcp` with the same identity and hardened
+  runtime as the daemon and no entitlements. Notarization covers it as part of the
+  bundle, and Sparkle replaces it with the rest of the app.
+- Signing is inner-to-outer with the hardened runtime: the daemon, the MCP helper, then Sparkle's
   `Autoupdate`, `Updater.app` and the framework (Sparkle's documented order, with no
   `--deep`), then the app. Library validation only lets the app load a framework
   signed by its own team, which is why Sparkle is re-signed with the app's identity.
@@ -929,6 +1234,13 @@ build can pass signing and still fail all of them:
   daemon never listens on — so every connect would quietly fall back to sudo. This is
   the only place the two are compared.
 - The bundled `vpnc-script` really does have both `networksetup` calls guarded.
+- **The MCP helper** is present and executable at `Contents/MacOS/anyway-mcp`, its
+  identifier is `<app id>.mcp` and that suffix agrees with
+  `kMCPHelperIdentifierSuffix` in `MCPWire.swift`, it verifies `--strict`, has the
+  hardened runtime and the app's Team ID, carries no entitlements when signed with a
+  certificate, and links no `@rpath` library. The app accepts a socket peer only with
+  that identifier and team, so any of these going wrong would surface only as "Can't
+  reach AnywayConnect".
 - **Sparkle.** The framework is the pinned version, laid out with `Versions/Current`
   → `B`, carries `Autoupdate` and `Updater.app` and no XPC services. The app links
   `@rpath/Sparkle.framework/…` and has the `@executable_path/../Frameworks` rpath.
@@ -1296,6 +1608,59 @@ Everything lives under `/tmp/anyway-scratch/e2e`. The throwaway keys are made by
 (each pid checked first), unregisters the stand-in from LaunchServices, deletes its
 defaults, caches and HTTP storage, and removes the scratch directories.
 `E2E_EVIDENCE_DIR=<dir>` keeps the results, logs and screenshots.
+
+```
+sh test/test-mcp-protocol.sh AnywayConnect.app
+```
+
+The MCP helper over real stdio JSON-RPC, in CI on both runners. It copies the
+bundle's helper to `/tmp/anyway-scratch/mcp-proto/anyway-mcp` and re-signs it ad-hoc
+as `me.kairyu.anywayconnect.mcpproto`, and refuses to run it unless `codesign` shows
+exactly that identifier, an ad-hoc signature and no Team ID. Without a team the copy
+can never reach any app, so every `tools/call` takes the fail-closed path.
+`test/mcp-driver.py` then checks both protocol eras, the routing rule and its
+ambiguous cases, the tool schemas and annotations, JSON-RPC errors, silent
+notifications, argument validation, an oversized line and a clean exit on EOF.
+
+```
+sh test/mcp-e2e/run.sh AnywayConnect.app
+```
+
+The helper against a stub host, end to end. **Local only**: it needs a Developer ID,
+because the signature checks are what it tests. The host,
+`/tmp/anyway-scratch/mcp-e2e/Host.app` (`me.kairyu.anywayconnect.mcpe2e`), is
+`MCPServer.swift` and its dependencies plus `test/mcp-e2e/host.swift`, an in-memory
+stand-in for the app with no config, tunnel or daemon. Its helper is the built one,
+re-signed `me.kairyu.anywayconnect.mcpe2e.mcp`. Each identity is asserted before
+anything runs, and because the socket path comes from the signing identifier the test
+uses its own socket and never the real app's. It covers the setting off (no socket,
+the "turn it on" error), the folder and socket modes, both protocol flows against the
+stub, `switch_profile` (by id and name, `not_found`, `ambiguous`, the no-op, allowed
+while busy, never calling connect or disconnect) and `get_status` staying on the
+tunnel's endpoint after a switch to a profile with a same-key endpoint, `nc -U`, a
+`python3` client and an ad-hoc helper being refused, `lsof` showing
+no network socket, the helper replaced on disk while running (refused with `-67034`,
+then recovering), `get_logs` redaction against `test/mcp-e2e/fixture.log`, the rate
+limit and round-trip latency.
+
+For approval, helpers are started through copies of `test/mcp-e2e/launcher.swift` (a
+spawn-and-wait stand-in host) signed as `…mcpe2e.launcher`, `…launcherb`, `…launcherp`
+(Developer ID) and `…launcheradhoc` (ad-hoc); the driver resolves the helper's own pid
+behind each launcher and asserts its parent, so the `lsof` checks look at the helper,
+the host and the launcher separately. The host's prompt is driven through a control
+file and its store is `/tmp/anyway-scratch/mcp-e2e/state/approved-hosts.json`, with a
+3-second wait. Suites: the first call asks once and returns "Waiting for approval"
+without hanging, concurrent calls share the prompt, and Allow lets them run; answers
+survive a host restart; a declined host gets the exact text, and every one of the seven
+tools is refused for a declined host and pending for an unapproved one, with no action
+run; the same path re-signed is not treated as approved (the running parent gives
+`host_unknown` `-67034`, a new one is asked about under its new key), an ad-hoc copy is
+asked about by path, and restoring the signature is allowed with no prompt; an unsigned
+host is keyed by path, and a different unsigned binary at that path is still allowed;
+a parent that is killed gives `host_unknown`, and a `/bin/sh` parent is asked about as
+an interpreter; turning the setting off and on keeps the store byte-identical. On exit
+it removes the host (including a restarted one), the helpers, the launchers, the
+scratch directories and the `mcpe2e` Application Support folder.
 
 There is no unit-test target for the AppKit code. Behaviour there is verified by
 compiling throwaway harnesses against the real sources: copy every file in

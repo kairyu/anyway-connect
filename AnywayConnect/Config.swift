@@ -129,6 +129,9 @@ struct GeneralSettings: Codable {
     var externalBrowser: String = ""
     var menubar: MenubarSettings = MenubarSettings()
     var autoReconnect: AutoReconnect = AutoReconnect()
+    /// Let AI assistants query and control the app through the bundled MCP helper.
+    /// Off by default; off means the app creates no socket at all.
+    var mcpEnabled: Bool = false
 
     init() {}
     init(from d: Decoder) throws {
@@ -138,6 +141,7 @@ struct GeneralSettings: Codable {
         externalBrowser = try c.decodeIfPresent(String.self, forKey: .externalBrowser) ?? ""
         menubar = try c.decodeIfPresent(MenubarSettings.self, forKey: .menubar) ?? MenubarSettings()
         autoReconnect = try c.decodeIfPresent(AutoReconnect.self, forKey: .autoReconnect) ?? AutoReconnect()
+        mcpEnabled = try c.decodeIfPresent(Bool.self, forKey: .mcpEnabled) ?? false
     }
 }
 

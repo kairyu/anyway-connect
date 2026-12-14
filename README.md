@@ -18,8 +18,11 @@ The name is a wink at Cisco AnyConnect: it connects *anyway*, on your terms.
   can be switched off under **Settings ▸ General ▸ Menu bar**; off means no
   requests at all. See [Public IP](docs/FEATURES.md#public-ip).
 - A Settings window for profiles, endpoints, LAN bypass, auto-reconnect, launch
-  at login, and installing the privileged helper.
+  at login, installing the privileged helper, and AI assistant access (MCP).
 - Reconnects by itself if the tunnel drops.
+- An optional MCP server, off by default, so AI assistants can check and control
+  the VPN, after you approve each assistant app. See
+  [AI assistants (MCP)](#ai-assistants-mcp).
 
 For how any of that actually behaves, see **[docs/FEATURES.md](docs/FEATURES.md)**.
 
@@ -77,6 +80,111 @@ them, which takes an administrator password.
 
 How the feed, the signing key and the release approval fit together is in
 [docs/FEATURES.md](docs/FEATURES.md#in-app-updates).
+
+## AI assistants (MCP)
+
+AnywayConnect ships a small [Model Context Protocol](https://modelcontextprotocol.io)
+server, so an AI client such as Kiro or Claude Desktop can check and control the VPN.
+It is off until you turn it on.
+
+What an assistant can do:
+
+- `get_status`: connection state, the current endpoint, the active profile, the
+  public IP, the privileged method connects use (`daemon`, `root_helper` or `none`)
+  and whether it is ready, and the app version.
+- `list_endpoints`: the active profile's endpoints, and every profile with its id,
+  name, endpoint count and whether it is the active one.
+- `switch_profile`: make another profile active, by id or name, as the menu's
+  **Profile** item does. The tunnel is left alone.
+- `connect`: connect to an endpoint of the active profile by key or label, switching
+  if already connected.
+- `disconnect`: disconnect.
+- `refresh_public_ip`: look the public IP up again, like **Refresh status**.
+- `get_logs`: recent tunnel log lines, with cookies, tokens and passwords removed.
+
+To set it up:
+
+1. Turn on **Settings ▸ AI Assistants ▸ Allow AI assistants to control
+   AnywayConnect**.
+2. Click **Show Config…**, choose your client (Kiro, Claude Desktop, Claude Code,
+   Cursor, VS Code or Codex CLI) and click **Copy**. The sheet says where the snippet
+   goes, and the snippet already holds this app's own helper path. For an app in
+   `/Applications`, Kiro's is:
+
+   ```json
+   {
+     "mcpServers": {
+       "anyway-connect": {
+         "command": "/Applications/AnywayConnect.app/Contents/MacOS/anyway-mcp"
+       }
+     }
+   }
+   ```
+
+   | Client | Where it goes |
+   | --- | --- |
+   | [Kiro](https://kiro.dev/docs/mcp/configuration/) | `~/.kiro/settings/mcp.json`, under `mcpServers` |
+   | [Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers) | `~/Library/Application Support/Claude/claude_desktop_config.json`, under `mcpServers` |
+   | [Claude Code](https://code.claude.com/docs/en/mcp) | a `claude mcp add --transport stdio --scope user …` command to run in Terminal |
+   | [Cursor](https://docs.grok.com/build/agents-window/mcp) | `~/.cursor/mcp.json`, under `mcpServers`, with `"type": "stdio"` |
+   | [VS Code](https://code.visualstudio.com/docs/copilot/reference/mcp-configuration) | `~/.copilot/mcp-config.json` (Copilot's portable format), under `mcpServers`, with `"type": "stdio"` and `"tools": ["*"]` |
+   | [Codex CLI](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) | `~/.codex/config.toml`, as an `[mcp_servers.anyway-connect]` table |
+
+3. The first time your client uses a tool, AnywayConnect asks
+   **“Kiro” wants to control AnywayConnect** with **Allow** and **Don't Allow**. The
+   tool call waits up to 25 seconds for your answer; if you take longer, the assistant
+   is told to wait for approval and call again. Both answers are remembered.
+
+The **Apps** list on the same tab shows every app that has asked, with what you answered
+and when. **Remove** forgets the selected app and **Remove All** forgets them all, which means they
+are asked again the next time they call a tool. Turning the setting off removes the
+socket but keeps the list, so turning it back on does not ask again. An app you
+declined gets an error saying where to change that.
+
+Which app is asking is decided by AnywayConnect, not by the assistant: it is the
+process that started the helper (for Kiro, its `Kiro Helper (Plugin)` process), checked
+by its code signature on every call. The prompt shows the team ID and signing
+identifier, or **unsigned, identified by path** for a program that is not signed with
+an Apple-issued identity (ad-hoc, linker-signed, self-signed or enterprise
+certificates, or none: most scripts, Homebrew `node` and `python`, your own builds).
+Such a program is remembered by its exact path, so whatever program is at that path
+later gets the same answer, and a path that changes on upgrade (for example after
+`brew upgrade node`) is asked about again; remove the old entry from the list. The
+name in the prompt is only a hint; the identity line is what to trust. Approving a
+shell or an interpreter such as `node` or `python` approves everything it runs, and
+the prompt says so.
+
+`connect` cannot finish on its own: sign-in still happens in your browser, so the
+assistant starts the connect and then checks `get_status` until it says `connected`.
+Your client asks before running `connect` or `disconnect`, because both are marked as
+destructive (a connect while connected drops the current tunnel first).
+Profiles and endpoints can only be created, edited or deleted in Settings, not by an
+assistant.
+
+How it is kept local and limited to you:
+
+- The helper talks to the running app over a Unix socket in
+  `~/Library/Application Support/me.kairyu.anywayconnect/mcp/` (folder `0700`, socket
+  `0600`). Nothing listens on the network.
+- The socket exists only while the setting is on. With it off, or the app not running,
+  the assistant gets an error telling you where to turn it on. The helper never
+  launches the app.
+- On every request the app checks that the other end is your user and is the helper
+  signed with AnywayConnect's own Developer ID, and the helper checks the app the same
+  way. An ad-hoc build cannot use this at all.
+- Every call is also checked against your answer for the app that started the
+  helper, as above.
+- The list is a record of your consent and makes first use by a new app visible. It
+  does not defend against malware running as you. Such a program can start the helper
+  through an app you approved, or replace itself with one; Kiro 1.7.25 ships with
+  Electron's RunAsNode fuse on, so any local program can run Kiro's helper as Node and
+  borrow Kiro's approval (Claude Desktop 1.11847.5 has it off). It can also edit the
+  list file, which sits beside the socket. Leave the setting off if that matters to
+  you.
+
+After AnywayConnect updates, restart the MCP server in your client. Log lines keep
+internal host names and addresses, which is what makes them useful. The details are in
+[docs/FEATURES.md](docs/FEATURES.md#ai-assistants-mcp).
 
 ## First run
 

@@ -175,6 +175,7 @@ cask "anyway-connect" do
 
   zap trash: [
     "~/.config/anyway-connect",
+    "~/Library/Application Support/me.kairyu.anywayconnect",
     "~/Library/Caches/me.kairyu.anywayconnect",
     "~/Library/HTTPStorages/me.kairyu.anywayconnect",
     "~/Library/Preferences/me.kairyu.anywayconnect.plist",

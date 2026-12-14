@@ -72,6 +72,7 @@ final class SettingsWindow: NSWindow {
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     let general = GeneralPane()
     let profiles = ProfilesPane()
+    let aiAssistants = AIAssistantsPane()
     let logs = LogsPane()
     private var tabVC: SettingsTabViewController!
 
@@ -95,6 +96,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let panes: [(SettingsPane, String, String)] = [
             (general,  "General",  "gearshape"),
             (profiles, "Profiles", "list.bullet.rectangle"),
+            (aiAssistants, "AI Assistants", "sparkles"),
             (logs,     "Logs",     "doc.plaintext"),
         ]
         for (vc, label, symbol) in panes {
@@ -124,6 +126,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     func reloadFromConfig() {
         general.reload()
         profiles.reload()
+        aiAssistants.reload()
         logs.refresh()
     }
 
@@ -494,6 +497,32 @@ class SettingsPane: NSViewController {
         return s
     }
 
+    /// The "?" popover, shared by every help button in the window. A second click on the
+    /// same button closes it.
+    func showHelp(_ message: String, from sender: NSButton, store: inout NSPopover?) {
+        if let p = store, p.isShown { p.close(); return }
+        let text = NSTextField(wrappingLabelWithString: message)
+        text.isSelectable = false
+        text.translatesAutoresizingMaskIntoConstraints = false
+        text.preferredMaxLayoutWidth = 300
+        text.widthAnchor.constraint(equalToConstant: 300).isActive = true
+        let container = NSView()
+        container.addSubview(text)
+        NSLayoutConstraint.activate([
+            text.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            text.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            text.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
+            text.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12),
+        ])
+        let vc = NSViewController()
+        vc.view = container
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.contentViewController = vc
+        store = popover
+        popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+    }
+
     func notifyAppDelegate() {
         (NSApp.delegate as? AppDelegate)?.refresh()
     }
@@ -761,32 +790,6 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         showHelp(Self.publicIPExplanation, from: sender, store: &publicIPPopover)
     }
 
-    /// The "?" popover, shared by every help button in the pane. A second click on the
-    /// same button closes it.
-    private func showHelp(_ message: String, from sender: NSButton, store: inout NSPopover?) {
-        if let p = store, p.isShown { p.close(); return }
-        let text = NSTextField(wrappingLabelWithString: message)
-        text.isSelectable = false
-        text.translatesAutoresizingMaskIntoConstraints = false
-        text.preferredMaxLayoutWidth = 300
-        text.widthAnchor.constraint(equalToConstant: 300).isActive = true
-        let container = NSView()
-        container.addSubview(text)
-        NSLayoutConstraint.activate([
-            text.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
-            text.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
-            text.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
-            text.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12),
-        ])
-        let vc = NSViewController()
-        vc.view = container
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.contentViewController = vc
-        store = popover
-        popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
-    }
-
     /// Which backend the UI is operating on.
     ///
     /// Stored in UserDefaults rather than the app config: it selects how this
@@ -794,15 +797,48 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
     /// machines. Defaults to the daemon when the build could actually use it, and
     /// to the helper when it can't, so the initial selection is always installable.
     private var selectedBackend: PrivilegedInstaller.Backend {
-        get {
-            if currentCodeIdentity() == nil { return .rootHelper }
-            let raw = UserDefaults.standard.string(forKey: Self.backendKey)
-            return raw == "rootHelper" ? .rootHelper : .daemon
-        }
+        get { Self.storedBackend }
         set {
             UserDefaults.standard.set(newValue == .rootHelper ? "rootHelper" : "daemon",
                                       forKey: Self.backendKey)
         }
+    }
+
+    /// The stored choice, readable without a pane: get_status words its advice for it.
+    static var storedBackend: PrivilegedInstaller.Backend {
+        if currentCodeIdentity() == nil { return .rootHelper }
+        let raw = UserDefaults.standard.string(forKey: backendKey)
+        return raw == "rootHelper" ? .rootHelper : .daemon
+    }
+
+    /// The privileged route connects take now, for the "Currently:" line below and
+    /// for MCP get_status, so the two always say the same thing.
+    static func currentPrivilegedRoute() -> PrivilegedRoute {
+        let inUse: PrivilegedRoute.Method
+        switch VPNRunner.shared.privilegedTransport() {
+        case .daemon:          inUse = .daemon
+        case .sudoHelper:      inUse = .rootHelper
+        case .interactiveSudo: inUse = .none
+        }
+        // Gathered only when there is something to explain: it can cost an XPC probe.
+        var daemon = PrivilegedRoute.DaemonState.usable
+        let selected: PrivilegedRoute.Selected = storedBackend == .rootHelper ? .rootHelper : .daemon
+        if inUse == .none && selected == .daemon {
+            let client = PrivilegedClient.shared
+            switch client.effectiveStatus {
+            case .notRegistered:    daemon = .notInstalled
+            case .requiresApproval: daemon = .waitingForApproval
+            case .enabled:
+                switch client.daemonCompatibility() {
+                case .current:     daemon = .usable
+                case .outdated:    daemon = .outdated
+                case .unreachable: daemon = .notResponding
+                }
+            default:                daemon = .unavailable
+            }
+        }
+        return .make(inUse: inUse, selected: selected, daemon: daemon,
+                     rootHelperInstalled: FileManager.default.isExecutableFile(atPath: VPNRunner.shared.rootHelper))
     }
 
     @objc private func backendChanged() {
@@ -1112,14 +1148,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
 
         // Say which privileged path connects will actually take, so the effect of
         // installing (or not) is visible rather than implied.
-        let route: String
-        switch VPNRunner.shared.privilegedTransport() {
-        case .daemon:          route = "connects use the privileged daemon"
-        case .sudoHelper:      route = "connects use the sudoers helper"
-        case .interactiveSudo: route = "connects will prompt for sudo"
-        }
-        helperRouteHint.stringValue = "Currently: \(route)."
-
+        helperRouteHint.stringValue = Self.currentPrivilegedRoute().currentlyLine
     }
 
     @objc private func installHelper() {
@@ -2384,6 +2413,382 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
         applyProfile()
     }
 
+}
+
+// ── AI Assistants pane ───────────────────────────────────────────────────────
+// The MCP server's switch, Show Config…, and the apps that have asked to use it with
+// the user's answers. Laid out like General: one right-aligned label column (the same
+// width as General's, so the window keeps its width), one control column, and the
+// explanations behind a "?". Removing an app means "ask again next time". Turning the
+// switch off removes the socket and keeps the answers.
+final class AIAssistantsPane: SettingsPane, NSTableViewDataSource, NSTableViewDelegate {
+    override var naturalWidth: CGFloat { 540 }
+
+    private(set) var mcpCheck: NSButton!
+    private(set) var helpButton: NSButton!
+    private(set) var helpPopover: NSPopover?
+    private(set) var mcpHint: NSTextField!
+    private(set) var showConfigButton: NSButton!
+    private(set) var tableView: NSTableView!
+    private(set) var removeButton: NSButton!
+    private(set) var removeAllButton: NSButton!
+    private(set) var saveErrorHint: NSTextField!
+    private(set) var emptyLabel: NSTextField!
+    /// The Show Config sheet while it is open.
+    private(set) var configSheet: MCPConfigSheet?
+    private var loading = false
+    private(set) var shown: [MCPApprovalRecord] = []
+
+    /// Where the sheet's Copy writes. A harness swaps in a private pasteboard so a test
+    /// never overwrites the user's clipboard.
+    var pasteboard: NSPasteboard = .general
+    /// Where the sheet remembers the last chosen client. A harness uses a test suite.
+    var defaults: UserDefaults = .standard
+    /// The helper the config points at: this bundle's own copy, so the snippet names
+    /// wherever the app was actually installed.
+    var mcpHelperPath: () -> String = {
+        Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/anyway-mcp").path
+    }
+    /// The running server's state. Injectable so a harness can show a real state
+    /// without creating a socket.
+    var mcpStatusProvider: () -> MCPServer.Status? = {
+        (NSApp.delegate as? AppDelegate)?.mcpServer?.status
+    }
+    /// The answered hosts. Injectable so a harness can use a scratch-backed store.
+    var approvalsProvider: () -> MCPHostApprovals? = {
+        (NSApp.delegate as? AppDelegate)?.mcpApprovals
+    }
+
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .short
+        f.timeStyle = .short
+        return f
+    }()
+
+    static let mcpExplanation =
+        "Lets AI assistants such as Kiro or Claude check and control the VPN through a helper "
+        + "in this app. It talks to the app over a local socket only; nothing listens on the network.\n\n"
+        + "The first time an app starts the helper, AnywayConnect asks whether to allow it. "
+        + "Apps lists your answers; remove one to be asked again. The list is a consent record: "
+        + "it doesn't stop software already running as you from going through an app you allowed.\n\n"
+        + "Turning this off removes the socket and keeps the answers."
+
+    override func content() -> NSView {
+        mcpCheck = check("Allow AI assistants to control AnywayConnect", #selector(applyMCP))
+        // The same "?" as General's public IP row.
+        helpButton = NSButton(title: "", target: self, action: #selector(showMCPHelp))
+        helpButton.bezelStyle = .helpButton
+        helpButton.controlSize = .small
+        helpButton.toolTip = Self.mcpExplanation
+        helpButton.setAccessibilityLabel("About the MCP server")
+        helpButton.translatesAutoresizingMaskIntoConstraints = false
+        let mcpRow = NSStackView(views: [mcpCheck, helpButton])
+        mcpRow.orientation = .horizontal
+        mcpRow.alignment = .centerY
+        mcpRow.spacing = 4
+        // One fixed line, so a status change can never move the layout.
+        mcpHint = hint("", fixedLines: 1)
+        mcpHint.lineBreakMode = .byTruncatingTail
+        showConfigButton = button("Show Config…", #selector(showConfig))
+
+        tableView = NSTableView()
+        tableView.identifier = NSUserInterfaceItemIdentifier("approvedHosts")
+        tableView.rowHeight = 34
+        tableView.usesAlternatingRowBackgroundColors = true
+        tableView.allowsEmptySelection = true
+        tableView.allowsMultipleSelection = false
+        // Widths 190/70/104 plus 3 x 6 = 382, inside the 383 pt left by kHintWidth after
+        // the 2 pt bezel and a 15 pt legacy scroller. App takes whatever else there is.
+        tableView.intercellSpacing = NSSize(width: 6, height: 2)
+        tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        for (id, title, w, minW) in [("app", "App", 190, 120), ("decision", "Decision", 70, 70),
+                                     ("date", "Date", 104, 104)] {
+            let c = NSTableColumn(identifier: .init(id))
+            c.title = title
+            c.width = CGFloat(w)
+            c.minWidth = CGFloat(minW)
+            tableView.addTableColumn(c)
+        }
+        tableView.dataSource = self
+        tableView.delegate = self
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.borderType = .bezelBorder
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.documentView = tableView
+        emptyLabel = NSTextField(labelWithString: "No apps have asked yet.")
+        emptyLabel.font = .systemFont(ofSize: 13)
+        emptyLabel.textColor = .secondaryLabelColor
+        emptyLabel.alignment = .center
+        emptyLabel.lineBreakMode = .byTruncatingTail
+        emptyLabel.translatesAutoresizingMaskIntoConstraints = false
+        // Overlaid in a container rather than added to the scroll view, whose tiling
+        // repositions its own subviews and left the label over the header.
+        let list = NSView()
+        list.translatesAutoresizingMaskIntoConstraints = false
+        list.addSubview(scroll)
+        list.addSubview(emptyLabel)
+        NSLayoutConstraint.activate([
+            list.widthAnchor.constraint(equalToConstant: kHintWidth),
+            list.heightAnchor.constraint(equalToConstant: 170),
+            scroll.leadingAnchor.constraint(equalTo: list.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: list.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: list.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: list.bottomAnchor),
+            emptyLabel.centerXAnchor.constraint(equalTo: list.centerXAnchor),
+            // Below the header row.
+            emptyLabel.centerYAnchor.constraint(equalTo: list.centerYAnchor, constant: 12),
+            emptyLabel.widthAnchor.constraint(lessThanOrEqualTo: list.widthAnchor, constant: -40),
+        ])
+
+        removeButton = button("Remove", #selector(removeSelected))
+        removeAllButton = button("Remove All", #selector(removeAll))
+        saveErrorHint = NSTextField(labelWithString: "")
+        saveErrorHint.font = .systemFont(ofSize: 11)
+        saveErrorHint.textColor = .systemRed
+        saveErrorHint.lineBreakMode = .byTruncatingTail
+        saveErrorHint.translatesAutoresizingMaskIntoConstraints = false
+        saveErrorHint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        // Right-aligned like General's Install / Remove pair, inside the same width.
+        let spacer = NSView()
+        spacer.translatesAutoresizingMaskIntoConstraints = false
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        let listButtons = NSStackView(views: [saveErrorHint, spacer, removeButton, removeAllButton])
+        listButtons.orientation = .horizontal
+        listButtons.alignment = .centerY
+        listButtons.spacing = 6
+        listButtons.translatesAutoresizingMaskIntoConstraints = false
+        listButtons.widthAnchor.constraint(equalToConstant: kHintWidth).isActive = true
+
+        let rows: [[NSView]] = [
+            [formLabel("MCP server:"), mcpRow],
+            [NSGridCell.emptyContentView, mcpHint],
+            [NSGridCell.emptyContentView, showConfigButton],
+            [formLabel("Apps:"), list],
+            [NSGridCell.emptyContentView, listButtons],
+        ]
+        let grid = form(rows)
+        func row(_ view: NSView) -> NSGridRow? {
+            guard let i = rows.firstIndex(where: { $0.contains(where: { $0 === view }) })
+            else { return nil }
+            return grid.row(at: i)
+        }
+        row(mcpHint)?.topPadding = -4          // hugging the checkbox, like "Detected:"
+        row(list)?.topPadding = 14
+        row(list)?.yPlacement = .top
+        // General's widest label, so both panes share one label column and the window
+        // keeps the same width when switching between them.
+        grid.column(at: 0).width = ceil(formLabel("openconnect binary:").intrinsicContentSize.width)
+        return column([grid], spacing: 14)
+    }
+
+    override var focusChain: [NSView] {
+        [mcpCheck, helpButton, showConfigButton, tableView, removeButton, removeAllButton]
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(configDidChange),
+            name: ConfigStore.didChangeNotification, object: nil)
+        // The socket starts or stops after the checkbox's save reaches AppDelegate.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(mcpStatusDidChange),
+            name: MCPServer.statusDidChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(approvalsDidChange),
+            name: MCPHostApprovals.didChangeNotification, object: nil)
+    }
+
+    func reload() {
+        loadViewIfNeeded()
+        loading = true
+        mcpCheck.state = ConfigStore.shared.config.general.mcpEnabled ? .on : .off
+        loading = false
+        refreshMCPHint()
+        reloadList()
+    }
+
+    @objc private func configDidChange() {
+        guard isViewLoaded else { return }
+        // The menu and other panes save config too; only the checkbox follows here.
+        let wanted: NSControl.StateValue = ConfigStore.shared.config.general.mcpEnabled ? .on : .off
+        if mcpCheck.state != wanted {
+            loading = true
+            mcpCheck.state = wanted
+            loading = false
+        }
+        refreshMCPHint()
+    }
+
+    @objc private func mcpStatusDidChange() {
+        guard isViewLoaded else { return }
+        refreshMCPHint()
+    }
+
+    @objc private func approvalsDidChange() {
+        guard isViewLoaded else { return }
+        reloadList()
+    }
+
+    /// Writes only the MCP setting, so nothing else on another pane is overwritten.
+    @objc private func applyMCP() {
+        guard !loading else { return }
+        let on = mcpCheck.state == .on
+        ConfigStore.shared.update { c in c.general.mcpEnabled = on }
+        notifyAppDelegate()
+    }
+
+    @objc private func showMCPHelp(_ sender: NSButton) {
+        showHelp(Self.mcpExplanation, from: sender, store: &helpPopover)
+    }
+
+    // MARK: - MCP server state
+
+    /// The server's state, or a fallback when there is no server object: a harness, or
+    /// before applicationDidFinishLaunching created it.
+    func currentMCPStatus() -> MCPServer.Status {
+        if let s = mcpStatusProvider() { return s }
+        if MCPIdentity.appSide(currentCodeIdentity()) == nil { return .unsigned }
+        return mcpCheck.state == .on ? .unavailable("not running in this process") : .off
+    }
+
+    /// Show the server's state under the checkbox, and whether Show Config can work.
+    func refreshMCPHint() {
+        guard mcpHint != nil else { return }
+        let status = currentMCPStatus()
+        switch status {
+        case .off:                      mcpHint.stringValue = "Off."
+        case .listening:                mcpHint.stringValue = "On, local only."
+        case .unavailable(let reason):  mcpHint.stringValue = "Couldn't start: \(reason)."
+        case .unsigned:
+            mcpHint.stringValue = "Needs an Apple-issued signing identity. This build is ad-hoc signed."
+        }
+        mcpHint.toolTip = mcpHint.stringValue
+        let signed = status != .unsigned
+        mcpCheck.isEnabled = signed
+        // A translocated app runs from a randomised path that disappears, so a config
+        // pointing there would stop working; the same goes for a missing helper.
+        let path = mcpHelperPath()
+        let usable = FileManager.default.isExecutableFile(atPath: path)
+            && !path.contains("/AppTranslocation/")
+        showConfigButton.isEnabled = signed && usable
+        showConfigButton.toolTip = usable
+            ? "MCP client configs that run \(path)"
+            : "Move AnywayConnect to Applications and reopen it"
+        updateListControls()
+    }
+
+    /// Opens the config examples as a sheet on the Settings window.
+    @objc func showConfig() {
+        guard configSheet == nil, let parent = view.window else { return }
+        let sheet = MCPConfigSheet(helperPath: mcpHelperPath(), pasteboard: pasteboard, defaults: defaults,
+                                   maxWidth: parent.contentLayoutRect.width)
+        sheet.onClose = { [weak self] in self?.configSheet = nil }
+        configSheet = sheet
+        parent.beginSheet(sheet.window)
+    }
+
+    // MARK: - The list
+
+    func reloadList() {
+        guard tableView != nil else { return }
+        shown = approvalsProvider()?.records ?? []
+        tableView.reloadData()
+        if let err = approvalsProvider()?.lastSaveError {
+            saveErrorHint.stringValue = "Couldn't save the list: \(err)."
+        } else {
+            saveErrorHint.stringValue = ""
+        }
+        saveErrorHint.toolTip = saveErrorHint.stringValue
+        updateListControls()
+    }
+
+    private func updateListControls() {
+        guard removeAllButton != nil else { return }
+        let usable = currentMCPStatus() != .unsigned && approvalsProvider() != nil
+        removeAllButton.isEnabled = usable && !shown.isEmpty
+        removeButton.isEnabled = usable && shown.indices.contains(tableView.selectedRow)
+        emptyLabel.isHidden = !shown.isEmpty
+        emptyLabel.stringValue = currentMCPStatus() != .unsigned ? "No apps have asked yet."
+            : "Needs an Apple-issued signing identity."
+    }
+
+    @objc private func removeAll() {
+        // No confirmation: undoing it costs one prompt per app (annotate's Forget All).
+        approvalsProvider()?.removeAll()
+    }
+
+    @objc private func removeSelected() {
+        let row = tableView.selectedRow
+        guard shown.indices.contains(row) else { return }
+        let key = shown[row].key
+        // Cleared first, so the selection can't land on the row that moves up.
+        tableView.deselectAll(nil)
+        approvalsProvider()?.remove(key: key)
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { shown.count }
+
+    func tableViewSelectionDidChange(_ notification: Notification) { updateListControls() }
+
+    /// The row's full identity, for its tooltip: the signature, or the path that stands
+    /// in for one.
+    static func identityTooltip(_ r: MCPApprovalRecord) -> String {
+        let path = MCPText.oneLine(r.path, max: 1024)
+        switch r.kind {
+        case .signed:   return MCPText.oneLine(r.identityLabel, max: 400) + "\n" + path
+        case .unsigned: return "Unsigned, identified by path:\n" + path
+        }
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard shown.indices.contains(row), let id = tableColumn?.identifier.rawValue else { return nil }
+        let r = shown[row]
+        let cell = NSTableCellView()
+        cell.toolTip = Self.identityTooltip(r)
+        func text(_ s: String, size: CGFloat = 13, secondary: Bool = false,
+                  truncation: NSLineBreakMode = .byTruncatingTail) -> NSTextField {
+            let tf = NSTextField(labelWithString: s)
+            tf.font = .systemFont(ofSize: size)
+            tf.textColor = secondary ? .secondaryLabelColor : .labelColor
+            tf.lineBreakMode = truncation
+            tf.translatesAutoresizingMaskIntoConstraints = false
+            tf.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            return tf
+        }
+        func place(_ views: [NSView]) {
+            let stack = NSStackView(views: views)
+            stack.orientation = .vertical
+            stack.alignment = .leading
+            stack.spacing = 0
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
+                stack.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -4),
+                stack.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            ])
+            for v in views { v.widthAnchor.constraint(lessThanOrEqualTo: cell.widthAnchor, constant: -8).isActive = true }
+        }
+        switch id {
+        case "app":
+            let name = text(MCPText.oneLine(r.name, max: 120))
+            // The identity as a second, smaller line; the full text is in the tooltip.
+            let identity = text(MCPText.oneLine(r.identityLabel, max: 120), size: 11, secondary: true,
+                                truncation: .byTruncatingMiddle)
+            place([name, identity])
+        case "decision":
+            place([text(r.decision == .allowed ? "Allowed" : "Not allowed", size: 11)])
+        case "date":
+            place([text(Self.dateFormatter.string(from: r.decidedAt), size: 11)])
+        default:
+            return nil
+        }
+        return cell
+    }
 }
 
 // ── Logs pane ────────────────────────────────────────────────────────────────

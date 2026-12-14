@@ -83,6 +83,12 @@ jobs:
       - name: Verify bundle invariants
         run: sh scripts/verify-bundle.sh AnywayConnect.app
 
+      # The MCP helper over real stdio JSON-RPC: handshake, both protocol eras, schemas,
+      # errors and argument validation. Uses an ad-hoc copy, which can never reach any
+      # app, so it needs no secrets; the stub-host end-to-end is local only.
+      - name: Test MCP protocol
+        run: sh test/test-mcp-protocol.sh AnywayConnect.app
+
       - name: Test connect flow
         run: sh test/test-connect-flow.sh
       # The cask's refusal to uninstall while a tunnel is up. Runs here rather than only

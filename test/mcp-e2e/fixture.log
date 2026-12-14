@@ -1,0 +1,60 @@
+[2026-12-14 10:01:00] [anyway] poll 1: tunnel utun4 up, route 10.0.1.0/24 via vpn-office.example.com
+[2026-12-14 10:02:00] [anyway] poll 2: tunnel utun4 up, route 10.0.2.0/24 via vpn-office.example.com
+[2026-12-14 10:03:00] [anyway] poll 3: tunnel utun4 up, route 10.0.3.0/24 via vpn-office.example.com
+[2026-12-14 10:04:00] [anyway] poll 4: tunnel utun4 up, route 10.0.4.0/24 via vpn-office.example.com
+[2026-12-14 10:05:00] [anyway] poll 5: tunnel utun4 up, route 10.0.5.0/24 via vpn-office.example.com
+[2026-12-14 10:06:00] [anyway] poll 6: tunnel utun4 up, route 10.0.6.0/24 via vpn-office.example.com
+[2026-12-14 10:07:00] [anyway] poll 7: tunnel utun4 up, route 10.0.7.0/24 via vpn-office.example.com
+[2026-12-14 10:08:00] [anyway] poll 8: tunnel utun4 up, route 10.0.8.0/24 via vpn-office.example.com
+[2026-12-14 10:09:00] [anyway] poll 9: tunnel utun4 up, route 10.0.9.0/24 via vpn-office.example.com
+[2026-12-14 10:10:00] [anyway] poll 10: tunnel utun4 up, route 10.0.10.0/24 via vpn-office.example.com
+[2026-12-14 10:11:00] [anyway] poll 11: tunnel utun4 up, route 10.0.11.0/24 via vpn-office.example.com
+[2026-12-14 10:12:00] [anyway] poll 12: tunnel utun4 up, route 10.0.12.0/24 via vpn-office.example.com
+[2026-12-14 10:13:00] [anyway] poll 13: tunnel utun4 up, route 10.0.13.0/24 via vpn-office.example.com
+[2026-12-14 10:14:00] [anyway] poll 14: tunnel utun4 up, route 10.0.14.0/24 via vpn-office.example.com
+[2026-12-14 10:15:00] [anyway] poll 15: tunnel utun4 up, route 10.0.15.0/24 via vpn-office.example.com
+[2026-12-14 10:16:00] [anyway] poll 16: tunnel utun4 up, route 10.0.16.0/24 via vpn-office.example.com
+[2026-12-14 10:17:00] [anyway] poll 17: tunnel utun4 up, route 10.0.17.0/24 via vpn-office.example.com
+[2026-12-14 10:18:00] [anyway] poll 18: tunnel utun4 up, route 10.0.18.0/24 via vpn-office.example.com
+[2026-12-14 10:19:00] [anyway] poll 19: tunnel utun4 up, route 10.0.19.0/24 via vpn-office.example.com
+[2026-12-14 10:20:00] [anyway] poll 20: tunnel utun4 up, route 10.0.20.0/24 via vpn-office.example.com
+[2026-12-14 10:21:00] [anyway] poll 21: tunnel utun4 up, route 10.0.21.0/24 via vpn-office.example.com
+[2026-12-14 10:22:00] [anyway] poll 22: tunnel utun4 up, route 10.0.22.0/24 via vpn-office.example.com
+[2026-12-14 10:23:00] [anyway] poll 23: tunnel utun4 up, route 10.0.23.0/24 via vpn-office.example.com
+[2026-12-14 10:24:00] [anyway] poll 24: tunnel utun4 up, route 10.0.24.0/24 via vpn-office.example.com
+[2026-12-14 10:25:00] [anyway] poll 25: tunnel utun4 up, route 10.0.25.0/24 via vpn-office.example.com
+[2026-12-14 10:26:00] [anyway] poll 26: tunnel utun4 up, route 10.0.26.0/24 via vpn-office.example.com
+[2026-12-14 10:27:00] [anyway] poll 27: tunnel utun4 up, route 10.0.27.0/24 via vpn-office.example.com
+[2026-12-14 10:28:00] [anyway] poll 28: tunnel utun4 up, route 10.0.28.0/24 via vpn-office.example.com
+[2026-12-14 10:29:00] [anyway] poll 29: tunnel utun4 up, route 10.0.29.0/24 via vpn-office.example.com
+[2026-12-14 10:30:00] [anyway] poll 30: tunnel utun4 up, route 10.0.30.0/24 via vpn-office.example.com
+[2026-12-14 10:31:00] [anyway] poll 31: tunnel utun4 up, route 10.0.31.0/24 via vpn-office.example.com
+[2026-12-14 10:32:00] [anyway] poll 32: tunnel utun4 up, route 10.0.32.0/24 via vpn-office.example.com
+[2026-12-14 10:33:00] [anyway] poll 33: tunnel utun4 up, route 10.0.33.0/24 via vpn-office.example.com
+[2026-12-14 10:34:00] [anyway] poll 34: tunnel utun4 up, route 10.0.34.0/24 via vpn-office.example.com
+[2026-12-14 10:35:00] [anyway] poll 35: tunnel utun4 up, route 10.0.35.0/24 via vpn-office.example.com
+[2026-12-14 10:36:00] [anyway] poll 36: tunnel utun4 up, route 10.0.36.0/24 via vpn-office.example.com
+[2026-12-14 10:37:00] [anyway] poll 37: tunnel utun4 up, route 10.0.37.0/24 via vpn-office.example.com
+[2026-12-14 10:38:00] [anyway] poll 38: tunnel utun4 up, route 10.0.38.0/24 via vpn-office.example.com
+[2026-12-14 10:39:00] [anyway] poll 39: tunnel utun4 up, route 10.0.39.0/24 via vpn-office.example.com
+[2026-12-14 10:40:00] [anyway] poll 40: tunnel utun4 up, route 10.0.40.0/24 via vpn-office.example.com
+[2026-12-14 10:41:00] [anyway] poll 41: tunnel utun4 up, route 10.0.41.0/24 via vpn-office.example.com
+[2026-12-14 10:42:00] [anyway] poll 42: tunnel utun4 up, route 10.0.42.0/24 via vpn-office.example.com
+[2026-12-14 10:43:00] [anyway] poll 43: tunnel utun4 up, route 10.0.43.0/24 via vpn-office.example.com
+[2026-12-14 10:44:00] [anyway] poll 44: tunnel utun4 up, route 10.0.44.0/24 via vpn-office.example.com
+[2026-12-14 10:45:00] [anyway] poll 45: tunnel utun4 up, route 10.0.45.0/24 via vpn-office.example.com
+[2026-12-14 10:46:00] [anyway] poll 46: tunnel utun4 up, route 10.0.46.0/24 via vpn-office.example.com
+[2026-12-14 10:47:00] [anyway] poll 47: tunnel utun4 up, route 10.0.47.0/24 via vpn-office.example.com
+[2026-12-14 10:48:00] [anyway] poll 48: tunnel utun4 up, route 10.0.48.0/24 via vpn-office.example.com
+[2026-12-14 10:49:00] [anyway] poll 49: tunnel utun4 up, route 10.0.49.0/24 via vpn-office.example.com
+[2026-12-14 10:50:00] [anyway] poll 50: tunnel utun4 up, route 10.0.50.0/24 via vpn-office.example.com
+[2026-12-14 10:51:00] [anyway] phase 1 OK — endpoint 'office' (vpn-office.example.com)
+[anyway]   HOST=10.9.9.9 RESOLVE=vpn-office.example.com:10.9.9.9 FINGERPRINT=present COOKIE=<1234 bytes>
+COOKIE='strapkey=MOCK1; webvpn=ABC@123@DEF'
+cookie=abc def ghi
+Set-Cookie: webvpn=SECRET1; path=/
+Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.e30.c2lnbmF0dXJl
+https://sso.example/saml?SAMLRequest=abc&RelayState=xyz
+[anyway] retry COOKIE=<1234 bytes> FINGERPRINT=present
+token 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+[2026-12-14 10:52:00] [anyway] CSTP connected, configured as 10.20.30.40

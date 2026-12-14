@@ -137,6 +137,58 @@ else
     fi
 fi
 
+# --- MCP helper -------------------------------------------------------------
+# Contents/MacOS/anyway-mcp, the stdio server an AI client launches. The app accepts a
+# socket peer only if it is signed "<app id>.mcp" by the app's own team, so a helper
+# with the wrong identifier, another team or a broken signature cannot reach the app
+# at all — a failure that would otherwise surface only as "Can't reach AnywayConnect".
+MCP="$APP/Contents/MacOS/anyway-mcp"
+if [ -f "$MCP" ] && [ -x "$MCP" ]; then
+    ok "MCP helper present and executable: Contents/MacOS/anyway-mcp"
+    MCP_IDENT=$(codesign -dv "$MCP" 2>&1 | sed -n 's/^Identifier=//p' | head -n 1)
+    [ "$MCP_IDENT" = "$APP_ID.mcp" ] && ok "MCP helper identifier is $APP_ID.mcp" \
+        || bad "MCP helper identifier is '${MCP_IDENT:-unknown}', expected $APP_ID.mcp"
+    # The same duplicated-literal check as the daemon's suffix.
+    MCP_SWIFT_SUFFIX=$(sed -n 's/^public let kMCPHelperIdentifierSuffix = "\(.*\)"/\1/p' \
+                       AnywayConnect/MCPWire.swift 2>/dev/null)
+    MCP_BUILT_SUFFIX=${MCP_IDENT#"$APP_ID"}
+    if [ -z "$MCP_SWIFT_SUFFIX" ]; then
+        info "could not read kMCPHelperIdentifierSuffix (running outside the source tree)"
+    elif [ "$MCP_BUILT_SUFFIX" = "$MCP_SWIFT_SUFFIX" ]; then
+        ok "MCP helper suffix agrees between build-app.sh and MCPWire.swift ($MCP_SWIFT_SUFFIX)"
+    else
+        bad "MCP helper suffix disagrees: bundle has '$MCP_BUILT_SUFFIX', Swift expects '$MCP_SWIFT_SUFFIX'"
+    fi
+    codesign --verify --strict "$MCP" >/dev/null 2>&1 \
+        && ok "signature verifies (--strict) on Contents/MacOS/anyway-mcp" \
+        || bad "codesign --verify --strict failed on Contents/MacOS/anyway-mcp"
+    codesign -dv --verbose=4 "$MCP" 2>&1 | grep -q "flags=.*runtime" \
+        && ok "hardened runtime on Contents/MacOS/anyway-mcp" \
+        || bad "no hardened runtime on Contents/MacOS/anyway-mcp"
+    MCP_TEAM=$(codesign -dv --verbose=4 "$MCP" 2>&1 | sed -n 's/^TeamIdentifier=//p' | head -n 1)
+    MCP_APP_TEAM=$(codesign -dv --verbose=4 "$APP" 2>&1 | sed -n 's/^TeamIdentifier=//p' | head -n 1)
+    if [ -z "$MCP_TEAM" ] || [ "$MCP_TEAM" != "$MCP_APP_TEAM" ]; then
+        bad "MCP helper has Team ID '${MCP_TEAM:-unknown}', the app has '${MCP_APP_TEAM:-unknown}'"
+    elif [ "$MCP_TEAM" = "not set" ]; then
+        info "MCP helper and the app are both ad-hoc signed (no Team ID): AI assistant control is unavailable"
+    else
+        ok "MCP helper has the app's Team ID ($MCP_TEAM)"
+    fi
+    if codesign -dv --verbose=4 "$MCP" 2>&1 | grep -q '^Authority='; then
+        ents=$(codesign -d --entitlements - --xml "$MCP" 2>/dev/null | grep -c '<key>' || true)
+        [ "${ents:-0}" -eq 0 ] && ok "MCP helper carries no entitlements" \
+            || bad "MCP helper signed with a certificate carries $ents entitlement(s)"
+    fi
+    # Foundation-only: it must never load Sparkle or anything else from the bundle.
+    if otool -L "$MCP" 2>/dev/null | grep -q '@rpath'; then
+        bad "MCP helper links an @rpath library: $(otool -L "$MCP" | grep '@rpath' | head -n 1 | sed 's/^[[:space:]]*//')"
+    else
+        ok "MCP helper links no @rpath libraries"
+    fi
+else
+    bad "no executable MCP helper at Contents/MacOS/anyway-mcp"
+fi
+
 # --- vpnc-script patch ------------------------------------------------------
 # openconnect runs this as root. Shipping it unpatched is the one outcome the build
 # exists to prevent, so the shipped copy is checked rather than trusted.

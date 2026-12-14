@@ -1,5 +1,6 @@
 #!/bin/sh
-# Build AnywayConnect.app, including the privileged XPC daemon.
+# Build AnywayConnect.app, including the privileged XPC daemon and the anyway-mcp
+# helper (the stdio MCP server AI clients launch).
 #
 # Signing: SMAppService will only register a daemon whose signature the system
 # trusts, and the XPC listener authenticates its client by code-signing
@@ -35,6 +36,11 @@ HELPER_LABEL="${APP_ID}.privhelper"
 HELPER_BIN="$HELPER_LABEL"
 SRC_DIR="AnywayConnect"
 HELPER_SRC_DIR="AnywayConnectHelper"
+# The MCP helper. Named for what users type into a client config, not for a launchd
+# label: nothing ties this file name to its signing identifier.
+MCP_BIN="anyway-mcp"
+MCP_ID="${APP_ID}.mcp"
+MCP_SRC_DIR="AnywayConnectMCP"
 
 # --- Deployment target -------------------------------------------------------
 # swiftc with no -target compiles for the TOOLCHAIN's default minimum, not for
@@ -200,6 +206,22 @@ echo "  compiling $HELPER_BIN"
     "$SRC_DIR/PrivilegedProtocol.swift" \
     "$HELPER_SRC_DIR/main.swift"
 
+# --- Compile the MCP helper --------------------------------------------------
+# The stdio MCP server an AI client launches. A thin bridge to the running app over
+# its Unix socket, so it links nothing but Foundation and Security — never Sparkle.
+# Its signing identifier is the app's plus ".mcp", the suffix MCPWire.swift spells as
+# kMCPHelperIdentifierSuffix: each side derives the other's identity from its own, and
+# the app accepts a peer only if it carries this identifier and our team.
+echo "  compiling $MCP_BIN"
+/usr/bin/swiftc -O \
+    -target "$TARGET" \
+    -framework Foundation -framework Security \
+    -o "$APP/Contents/MacOS/$MCP_BIN" \
+    "$SRC_DIR/PrivilegedProtocol.swift" \
+    "$SRC_DIR/MCPWire.swift" \
+    "$MCP_SRC_DIR/MCPCore.swift" \
+    "$MCP_SRC_DIR/main.swift"
+
 # --- Compile the app ---------------------------------------------------------
 echo "  compiling $BIN"
 # Sparkle is linked from the verified tree and found at run time in the bundle's
@@ -218,11 +240,21 @@ echo "  compiling $BIN"
     "$SRC_DIR/ProfileImporter.swift" \
     "$SRC_DIR/AuthGroupSheet.swift" \
     "$SRC_DIR/PrivilegedInstaller.swift" \
+    "$SRC_DIR/PrivilegedRoute.swift" \
     "$SRC_DIR/VPNRunner.swift" \
     "$SRC_DIR/AppIcon.swift" \
     "$SRC_DIR/PublicIP.swift" \
     "$SRC_DIR/Updater.swift" \
     "$SRC_DIR/SupportFileRefresh.swift" \
+    "$SRC_DIR/MCPWire.swift" \
+    "$SRC_DIR/MCPLogRedactor.swift" \
+    "$SRC_DIR/MCPHostIdentity.swift" \
+    "$SRC_DIR/MCPHostApprovals.swift" \
+    "$SRC_DIR/MCPServer.swift" \
+    "$SRC_DIR/MCPApprovalPanel.swift" \
+    "$SRC_DIR/MCPClientConfig.swift" \
+    "$SRC_DIR/MCPConfigSheet.swift" \
+    "$SRC_DIR/MCPAppBridge.swift" \
     "$SRC_DIR/AppDelegate.swift" \
     "$SRC_DIR/SettingsWindow.swift" \
     "$SRC_DIR/main.swift"
@@ -354,6 +386,14 @@ codesign --force --timestamp --options runtime \
     --sign "$SIGN_ID" "$APP/Contents/MacOS/$HELPER_BIN" 2>&1 |
     grep -v "replacing existing signature" || true
 
+# Same identity and hardened runtime as the daemon, and no entitlements even ad-hoc:
+# it loads only system libraries, so library validation never comes into play.
+echo "  signing $MCP_BIN"
+codesign --force --timestamp --options runtime \
+    --identifier "$MCP_ID" \
+    --sign "$SIGN_ID" "$APP/Contents/MacOS/$MCP_BIN" 2>&1 |
+    grep -v "replacing existing signature" || true
+
 sparkle_sign "$APP" "$SIGN_ID" || exit 1
 
 # An ad-hoc signature has no Team ID, and library validation refuses any non-system
@@ -389,6 +429,7 @@ codesign --force --timestamp --options runtime \
 echo "  verifying"
 codesign --verify --strict --verbose=1 "$APP" 2>&1 | sed 's/^/    /'
 codesign -dv "$APP/Contents/MacOS/$HELPER_BIN" 2>&1 | grep -E "Identifier|TeamIdentifier|Signature" | sed 's/^/    /'
+codesign -dv "$APP/Contents/MacOS/$MCP_BIN" 2>&1 | grep -E "^Identifier" | sed 's/^/    /'
 
 # --- Swap in ------------------------------------------------------------------
 # Only now, with a signed and verified bundle in hand. `set -e` means any failure

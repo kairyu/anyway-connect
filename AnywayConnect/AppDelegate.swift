@@ -26,6 +26,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// its own, so a development build never shows it whatever the updater says.
     let updateDecision = UpdaterPolicy.decide(Bundle.main.infoDictionary ?? [:])
     var updater: AppUpdater?
+    /// The local socket the anyway-mcp helper talks to. Listens only while Settings ▸
+    /// AI Assistants ▸ "Allow AI assistants…" is on.
+    var mcpServer: MCPServer?
+    /// Which AI assistant hosts the user allowed or declined. Shared by the server and
+    /// the AI Assistants tab.
+    var mcpApprovals: MCPHostApprovals?
     /// Asks once per new build to refresh stale root-owned files; see SupportFileRefresh.
     var supportRefresh: SupportFileRefresh.Coordinator?
     /// Finds the row in a menu that is already open, so a lookup landing while the
@@ -116,6 +122,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self, andSelector: #selector(handleReopenEvent(_:withReply:)),
             forEventClass: AEEventClass(kCoreEventClass),
             andEventID: AEEventID(kAEReopenApplication))
+
+        // Last, once publicIP and the observers exist, so an MCP request can never meet
+        // a half-launched app. No socket is created while the setting is off.
+        // The approvals file sits beside the socket. Without an identity the server never
+        // listens; without a home the answers are kept in memory for this run only.
+        var store: MCPApprovalStore?
+        if let id = MCPIdentity.appSide(currentCodeIdentity()) {
+            if let home = MCPPaths.passwdHome() {
+                store = MCPApprovalStore(path: MCPPaths.approvalStorePath(appIdentifier: id.base, home: home))
+            } else {
+                NSLog("AnywayConnect MCP: no home directory; approvals are kept in memory only")
+            }
+        }
+        let approvals = MCPHostApprovals(store: store, prompt: MCPApprovalPanelPrompt())
+        mcpApprovals = approvals
+        mcpServer = MCPServer(control: self, isEnabled: { ConfigStore.shared.config.general.mcpEnabled },
+                              approvals: approvals)
+        mcpServer?.sync()
     }
 
     /// Guards against stacking one alert per impatient double-click.
@@ -329,6 +353,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func configDidChange() {
         if publicIP.syncSetting() { rebuildMenu() }
+        // Creates or removes the MCP socket when that setting changed; otherwise nothing.
+        mcpServer?.sync()
+    }
+
+    /// Remove the MCP socket file before exiting. A SIGTERM skips this; the next launch
+    /// finds the stale file refusing connections and replaces it.
+    func applicationWillTerminate(_ notification: Notification) {
+        mcpServer?.stop()
     }
 
     /// A lookup landed. Retitle the row in place instead of swapping in a new menu
@@ -654,6 +686,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func connectMenu(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
+        requestConnect(key)
+    }
+
+    /// What clicking an endpoint does: connect, or switch when already connected. Shared
+    /// with the MCP server so an assistant's connect takes exactly the menu's path.
+    func requestConnect(_ key: String) {
         userInitiatedDisconnect = false
         if case .connected = state { switchTo(key) } else { startConnect(key) }
     }
@@ -861,6 +899,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func switchProfile(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
+        activateProfile(id)
+    }
+
+    /// What picking a profile in the menu does. Shared with the MCP server so an
+    /// assistant's switch_profile takes exactly the menu's path. Leaves the tunnel alone.
+    func activateProfile(_ id: String) {
         ConfigStore.shared.setActiveProfile(id: id)
         refresh()
         if let name = ConfigStore.shared.activeProfile?.name { notify("Active profile: \(name)") }

@@ -1171,7 +1171,27 @@ notary key by GitHub's design, so the fork test runs before the file is even rea
 
 Runs on pull requests, on pushes to `main`, and on demand. (Which pushes run CI
 matters more than it looks: pushing a branch starts nothing, so the first run a
-branch gets is its pull request's.) **Three jobs.**
+branch gets is its pull request's.) **Four jobs.**
+
+**`changes`** — runs first, on `ubuntu-latest`, read-only and with no secrets, and
+decides whether anything but documentation changed (`scripts/ci-changes.sh`, tested by
+`test/test-ci-changes.sh`). A change is **docs-only** when every changed file is one
+of: a `*.md` file anywhere outside `.github/`, anything under `docs/`, `LICENSE`, or
+`anyway-connect.code-workspace`. Anything else counts as code, and so does every case
+where the answer is not certain: a `workflow_dispatch`, an all-zero or missing base
+commit, a git error, an empty diff. A pull request is compared from where it left its
+base (`base...head`), a push from `github.event.before`.
+
+On a docs-only change `build` **still runs and still reports** `build (macos-15)` and
+`build (macos-26)`, because those are the required checks on `main`. It runs on
+`ubuntu-latest` instead of macOS, skips every real step, and writes "Docs-only change:
+build skipped" to its log and summary. `version-gate` and `signed-build` are skipped.
+The tempting alternatives both leave a docs-only pull request unmergeable: a
+workflow-level `paths-ignore` stops the workflow from running, and GitHub then leaves
+its required checks pending; a job-level `if:` on the matrix is evaluated before the
+matrix expands, so the skipped job is reported as plain `build` and the two required
+names never appear. `release.yml` needs no rule of its own: its `gate` already does
+nothing on a push that leaves `VERSION` alone.
 
 **`build`** — the matrix, on `macos-15` and `macos-26`, and the **only one that
 gates a merge**. Both images are worth covering: `build-app.sh` pins a macOS 14
@@ -1575,6 +1595,16 @@ previous release" step against a stub `gh`, the refusal table of
 refuses, and `publish-appcast.sh` against a recording stub `gh` for every re-run case.
 Keys are throwaway pairs in a temporary directory; nothing talks to GitHub except the
 download of the pinned Sparkle archive. CI's build matrix runs it.
+
+```
+sh test/test-ci-changes.sh
+```
+
+`scripts/ci-changes.sh`, the docs-only rule, against a throwaway repository under
+`/tmp`: each allowlisted path alone, mixed changes, `VERSION`, a workflow file, a `.md`
+under `.github/`, renames in both directions, an empty commit, a base that moved on
+after the branch left it, an all-zero, empty or missing base, unrelated history, other
+events, and running outside a repository. CI's build matrix runs it.
 
 ```
 sh test/sparkle-e2e/run.sh

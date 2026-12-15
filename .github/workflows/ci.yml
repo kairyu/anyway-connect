@@ -20,6 +20,12 @@ name: CI
 # built to a GitHub prerelease; when it says no — the ordinary case — nothing is
 # published and nothing is said. Shipping is "edit VERSION and merge"; see
 # docs/FEATURES.md#ci-and-releases.
+#
+# All three wait on `changes`, which decides whether anything but documentation moved.
+# When only documentation did, `build` still runs and still reports `build (macos-15)`
+# and `build (macos-26)`, the two required checks, but on ubuntu-latest and with every
+# real step skipped; the other two jobs are skipped outright. See the comment on
+# `changes` for why that is the only shape that keeps the required checks reporting.
 
 on:
   push:
@@ -39,7 +45,56 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # `code: false` when every changed file is documentation, `true` otherwise. The rule
+  # and its tests are in scripts/ci-changes.sh and test/test-ci-changes.sh; it fails
+  # closed, so an unknown event, an all-zero or missing base, a git error or any path off
+  # the allowlist all say `true`.
+  #
+  # Why a job and not a filter. A workflow-level `paths` / `paths-ignore` filter would
+  # stop this workflow from running at all on a docs-only pull request, and GitHub
+  # documents that the checks of a workflow skipped that way "remain in a Pending state"
+  # and block the merge. A job-level `if:` on the `build` matrix is no better: `if:` is
+  # evaluated before the matrix is expanded, so a false one skips a single unexpanded
+  # `build` and `build (macos-15)` / `build (macos-26)` are never reported. So `build`
+  # always runs and always expands, and only its runner and its steps depend on this.
+  #
+  # ubuntu-latest, read-only, no secrets: this is `git diff` and nothing else.
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      code: ${{ steps.decide.outputs.code }}
+    steps:
+      # fetch-depth: 0 so both ends of the comparison and their merge base are present,
+      # for the same reason version-gate fetches everything.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide whether anything but documentation changed
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -u
+          case "$EVENT" in
+            pull_request) BASE=$PR_BASE;     HEAD=$PR_HEAD ;;
+            push)         BASE=$PUSH_BEFORE; HEAD=$GITHUB_SHA ;;
+            *)            BASE=;             HEAD= ;;
+          esac
+          sh scripts/ci-changes.sh "$EVENT" "$BASE" "$HEAD" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: changes
+    # !cancelled() so that a failed `changes` still gets a full build rather than a
+    # skipped one: its output is then empty, which every condition below reads as
+    # "code". A true `if:` is evaluated before the matrix and expands it as usual.
+    if: ${{ !cancelled() }}
     # Both are worth covering: the app's deployment target is macOS 14, so building on
     # the older image is what catches use of an API newer than that target, while the
     # newer image is what the author actually runs.
@@ -54,17 +109,33 @@ jobs:
       fail-fast: false
       matrix:
         runner: [macos-15, macos-26]
-    runs-on: ${{ matrix.runner }}
+    # A docs-only change still reports both matrix checks, named from the matrix value as
+    # always, but from ubuntu-latest: no macOS runner is queued for it. Tested against
+    # 'false' rather than 'true', here and on every step, so that an empty output (a
+    # failed `changes`) builds everything.
+    runs-on: ${{ needs.changes.outputs.code == 'false' && 'ubuntu-latest' || matrix.runner }}
 
     steps:
+      - name: Docs-only change, build skipped
+        if: needs.changes.outputs.code == 'false'
+        run: |
+          echo "Docs-only change: build skipped"
+          {
+            echo "### Docs-only change: build skipped"
+            echo
+            echo "Every changed file is documentation (see scripts/ci-changes.sh), so this check reports success from ubuntu-latest without building."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       # Full history, not the default shallow fetch: build-app.sh derives the version
       # with `git describe`, which needs tags. A shallow clone would silently produce
       # 0.0.0 and CI would stop testing the versioning at all.
       - uses: actions/checkout@v5
+        if: needs.changes.outputs.code != 'false'
         with:
           fetch-depth: 0
 
       - name: Show toolchain
+        if: needs.changes.outputs.code != 'false'
         run: |
           sw_vers
           xcodebuild -version
@@ -75,21 +146,26 @@ jobs:
       # patch still applies to current upstream — would be silently skipped, which is
       # the single most valuable thing this job verifies.
       - name: Install openconnect (for vpnc-script)
+        if: needs.changes.outputs.code != 'false'
         run: brew install openconnect
 
       - name: Build
+        if: needs.changes.outputs.code != 'false'
         run: ./build-app.sh
 
       - name: Verify bundle invariants
+        if: needs.changes.outputs.code != 'false'
         run: sh scripts/verify-bundle.sh AnywayConnect.app
 
       # The MCP helper over real stdio JSON-RPC: handshake, both protocol eras, schemas,
       # errors and argument validation. Uses an ad-hoc copy, which can never reach any
       # app, so it needs no secrets; the stub-host end-to-end is local only.
       - name: Test MCP protocol
+        if: needs.changes.outputs.code != 'false'
         run: sh test/test-mcp-protocol.sh AnywayConnect.app
 
       - name: Test connect flow
+        if: needs.changes.outputs.code != 'false'
         run: sh test/test-connect-flow.sh
       # The cask's refusal to uninstall while a tunnel is up. Runs here rather than only
       # on the release path because the guard is Ruby inside a shell heredoc, where the
@@ -97,23 +173,31 @@ jobs:
       # the release-candidate path only, which a pull request that leaves VERSION alone
       # never reaches. Without this step the guard would go unexercised until a bump.
       - name: Test cask uninstall guard
+        if: needs.changes.outputs.code != 'false'
         run: sh test/test-cask-guard.sh
       # The release pipeline's Sparkle scripts and release.yml's structure, with
       # throwaway keys and a stub gh. Here because the scripts only ever run for real in
       # the approval-gated publish-tap job, after a release has been notarized, where a
       # defect would leave a version stuck as a prerelease. Needs no secrets.
       - name: Test Sparkle release scripts
+        if: needs.changes.outputs.code != 'false'
         run: sh test/test-sparkle-release.sh
+      # The docs-only rule above, against a throwaway repository.
+      - name: Test docs-only change detection
+        if: needs.changes.outputs.code != 'false'
+        run: sh test/test-ci-changes.sh
 
       # ditto rather than zip, to preserve the bundle's symlinks and resource forks.
       # actions/upload-artifact would otherwise flatten the signature and the download
       # would not verify.
       - name: Package
+        if: needs.changes.outputs.code != 'false'
         run: |
           ditto -c -k --sequesterRsrc --keepParent \
             AnywayConnect.app "AnywayConnect-${{ matrix.runner }}.zip"
 
       - uses: actions/upload-artifact@v7
+        if: needs.changes.outputs.code != 'false'
         with:
           name: AnywayConnect-${{ matrix.runner }}
           path: AnywayConnect-${{ matrix.runner }}.zip
@@ -142,7 +226,12 @@ jobs:
   #
   # ubuntu-latest: this is git plumbing and nothing else. Nothing from the Apple
   # toolchain, so there is no reason to queue for a macOS runner.
+  #
+  # Skipped on a docs-only change. That cannot hide a release candidate: VERSION is not
+  # on the docs-only allowlist, so a change that moves it always counts as code.
   version-gate:
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     runs-on: ubuntu-latest
     outputs:
       rc: ${{ steps.detect.outputs.rc }}                  # 'yes' only for a same-repo PR that bumped VERSION
@@ -376,7 +465,7 @@ jobs:
   # excluded by Homebrew's :github_latest livecheck — so a pull-request run has no path to
   # the tap at all, by three independent mechanisms rather than by one.
   signed-build:
-    needs: version-gate
+    needs: [changes, version-gate]
     # macos-15 because release.yml uses macos-15, not because it is the better image —
     # macos-26 is newer and is what the author runs. A test build has to be made the
     # same way the release is or it is not the artifact that ships, and on this project
@@ -394,10 +483,13 @@ jobs:
     # anything else, including workflow_dispatch, is cleanly skipped. A fork
     # contributor still gets the ad-hoc matrix artifacts, which is the right outcome:
     # the code is built and tested, only the installable copy is withheld.
+    #
+    # Also skipped on a docs-only change: there is no new installable build to make.
     if: >-
-      github.event_name == 'push' ||
-      (github.event_name == 'pull_request' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
+      needs.changes.outputs.code != 'false' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
 
     # Non-blocking. Notarization is an external Apple service with a queue, and a slow
     # or rejected submission must never be what stops a merge — the matrix job above is

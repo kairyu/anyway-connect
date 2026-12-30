@@ -13,6 +13,8 @@ final class VPNRunner {
     let pidFile: URL
     let logFile: URL
     let endpointFile: URL
+    /// The session's LiveSplit.Record: what a live list update starts from.
+    let liveRecordFile: URL
     var browserWrapperPath = ""
     let rootHelper = "/usr/local/sbin/anyway-root-helper.sh"
     /// Written by the root helper. Root-owned, so it can't be forged by the
@@ -26,6 +28,7 @@ final class VPNRunner {
         pidFile = stateDir.appendingPathComponent("openconnect.pid")
         logFile = stateDir.appendingPathComponent("openconnect.log")
         endpointFile = stateDir.appendingPathComponent("endpoint")
+        liveRecordFile = stateDir.appendingPathComponent("split-live.json")
         try? FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
         sweepStaleCookies()
     }
@@ -134,7 +137,14 @@ final class VPNRunner {
 
     /// Argument-protocol version this build speaks to the root helper.
     /// 4, not 2: 1.0.2's helper answers 3 and must not pass the `>=` check below.
-    private let requiredHelperVersion = 4
+    /// 5 (one step above 1.0.8's 4) adds the split mode, domains and local-proxy
+    /// arguments and `update-split`, the live list update, which needs a wrapper at
+    /// kRouteWrapperProtocol and the route owner binary with or without domains, and
+    /// may exit 17. A version-4 helper would silently ignore the new arguments and
+    /// install the server's full tunnel for an Include-mode profile, and die with
+    /// "unknown subcommand" on `update-split`, so it must fail this check and leave
+    /// the app on a path that knows them.
+    private let requiredHelperVersion = 5
 
     /// True only if the installed helper is present, sudo-granted, and speaks a
     /// compatible argument protocol.
@@ -242,6 +252,21 @@ final class VPNRunner {
                     return
                 }
             }
+            // Include mode on privileged files that predate it would be refused at the
+            // root side (or, on the interactive path, run as a full tunnel by an old
+            // wrapper). Checked before SSO, so the user doesn't complete a browser
+            // sign-in for a connect that cannot happen.
+            if profile.lanAccess.splitMode == .include, !PrivilegedInstaller.splitTunnelSupportCurrent() {
+                self.appendLog("[anyway] Include mode needs the updated privileged files "
+                             + "(route wrapper, vpnc-script, DNS forwarder); not connecting")
+                DispatchQueue.main.async {
+                    completion(ConnectResult(
+                        ok: false,
+                        message: "Include mode needs updated privileged files — click Update in Settings ▸ General",
+                        endpointKey: ep.key, host: ep.host))
+                }
+                return
+            }
             for _ in 0..<3 { if !self.portBusy(self.ssoPort) { break }; Thread.sleep(forTimeInterval: 2.0) }
 
             // First auth attempt with the profile's current CSD setting.
@@ -347,7 +372,7 @@ final class VPNRunner {
             // and openconnect dies without running its disconnect teardown.
             let savedDefault = self.snapshotDefaultRoute()
 
-            self.truncateLog()
+            self.startSessionLog(profile: profile, endpoint: ep)
             self.appendLog("""
                 [anyway] phase 1 OK — endpoint '\(key)' (\(ep.host))
                 [anyway]   HOST=\(authHost.isEmpty ? "-" : authHost) RESOLVE=\(resolve) \
@@ -374,7 +399,7 @@ final class VPNRunner {
                     // A local privilege problem, not a bad node. Trying the other
                     // candidates would waste thirty seconds and then report the
                     // misleading "no tunnel confirmation".
-                    try? FileManager.default.removeItem(at: self.endpointFile)
+                    self.removeSessionFiles()
                     self.restoreDefaultRoute(savedDefault)
                     DispatchQueue.main.async {
                         completion(ConnectResult(ok: false, message: blocked,
@@ -410,7 +435,7 @@ final class VPNRunner {
             if ok {
                 self.appendLog("[anyway] tunnel established via \(connectHost)")
             } else {
-                try? FileManager.default.removeItem(at: self.endpointFile)
+                self.removeSessionFiles()
                 self.appendLog("[anyway] all phase-2 candidates failed; network restored")
             }
 
@@ -419,7 +444,7 @@ final class VPNRunner {
                 completion(ConnectResult(
                     ok: ok,
                     message: ok ? "Connected: \(ep.host) (via \(finalHost))"
-                                : "Tunnel failed — network restored (see Logs)",
+                                : "Tunnel failed — network restored (see Status)",
                     endpointKey: ep.key, host: ep.host))
             }
         }
@@ -525,74 +550,24 @@ final class VPNRunner {
 
     // MARK: - Exception routes
 
-    /// Expand the user's exception list into numeric CIDRs.
+    /// Whether a split-tunnel list entry is something we can turn into a route.
     ///
-    /// The routing table only holds addresses, so a host name has to be resolved
-    /// into something it can carry. That happens here — in the unprivileged app,
-    /// *before* the tunnel exists, so answers come from the normal resolver and
-    /// not from the VPN's DNS — and only numeric CIDRs are ever handed to the
-    /// root helper. The helper's validation therefore stays strictly numeric,
-    /// which is what keeps arbitrary strings out of a root context.
-    ///
-    /// This is a snapshot, and deliberately so: a host that moves address later,
-    /// or one behind a CDN answering with a rotating set, will not stay
-    /// excluded. Anything load-balanced wants an explicit CIDR instead.
-    func expandExceptionRoutes(_ entries: [String]) -> (routes: [String], notes: [String]) {
-        var routes: [String] = []
-        var notes: [String] = []
-        for raw in entries {
-            let entry = raw.trimmingCharacters(in: .whitespaces)
-            guard !entry.isEmpty else { continue }
-            if entry.contains("/") { routes.append(entry); continue }
-            if Self.isIPLiteral(entry) {
-                // A bare address is a single host.
-                routes.append(entry.contains(":") ? entry : "\(entry)/32")
-                continue
-            }
-            let addrs = resolveIPv4(entry)
-            if addrs.isEmpty {
-                notes.append("could not resolve '\(entry)' — skipped")
-            } else {
-                routes.append(contentsOf: addrs.map { "\($0)/32" })
-                notes.append("resolved \(entry) -> \(addrs.joined(separator: ", "))")
-            }
-        }
-        var seen = Set<String>()
-        return (routes.filter { seen.insert($0).inserted }, notes)
-    }
-
-    /// Whether an exception-list entry is something we can turn into a route.
-    ///
-    /// Accepts a CIDR block, a bare address, or a host name. The settings UI
-    /// checks against this before storing: an unparseable entry previously made
-    /// the root helper refuse the *entire tunnel*, with the reason visible only
-    /// in the log.
+    /// Accepts an IPv4 CIDR block, a bare IPv4 address, a host name, or a wildcard
+    /// domain (`*.x` or `.x`): exactly what SplitTunnelRules.parse accepts, so
+    /// Settings and the connect-time payload can never disagree. The settings UI checks
+    /// against this before storing: an unparseable entry previously made the root
+    /// helper refuse the *entire tunnel*, with the reason visible only in the log.
     static func isValidExceptionEntry(_ s: String) -> Bool {
-        // IPv4 only, on purpose. The route wrapper installs exceptions via the
-        // physical *IPv4* gateway and the root helper validates them as numeric
-        // IPv4, so accepting a v6 entry here would only move the failure to
-        // connect time — which is the trap this check exists to close.
-        if s.contains(":") { return false }
-        if s.contains("/") {
-            let parts = s.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
-            guard parts.count == 2, let len = Int(parts[1]) else { return false }
-            let addr = String(parts[0])
-            guard isIPLiteral(addr) else { return false }
-            return (0...32).contains(len)
-        }
-        if isIPLiteral(s) { return true }
-        // Host name: dot-separated labels of ASCII alphanumerics and hyphens.
-        guard s.contains("."), !s.hasPrefix("."), !s.hasSuffix(".") else { return false }
-        for label in s.split(separator: ".", omittingEmptySubsequences: false) {
-            guard !label.isEmpty, label.count <= 63,
-                  !label.hasPrefix("-"), !label.hasSuffix("-") else { return false }
-            for ch in label where !(ch.isASCII && (ch.isLetter || ch.isNumber || ch == "-")) {
-                return false
-            }
-        }
-        return true
+        if case .success = SplitTunnelRules.parse(s) { return true }
+        return false
     }
 
+    /// Connect-time lookup for plain host names in Exclude mode, done in the
+    /// unprivileged app *before* the tunnel exists, so answers come from the normal
+    /// resolver and not from the VPN's DNS. Only numeric CIDRs ever reach the root
+    /// side. A snapshot: a host that moves later, or a CDN's rotating set, does not
+    /// stay excluded, which is what domain routing through the forwarder adds.
+    ///
     /// IPv4 only: `route add -net` needs `-inet6` for v6, and mixing families
     /// silently would install nothing useful.
     private func resolveIPv4(_ host: String) -> [String] {
@@ -682,18 +657,48 @@ final class VPNRunner {
         let proto = profile.protocolName
         let transport = privilegedTransport()
 
+        // One payload for whichever transport runs: the active mode's list, parsed,
+        // with plain host names resolved in Exclude mode as before.
+        let supportCurrent = PrivilegedInstaller.splitTunnelSupportCurrent()
+        let payload = SplitPayloadBuilder.build(
+            profile: profile, supportCurrent: supportCurrent,
+            resolve: { self.resolveIPv4($0) })
+        for note in payload.notes { appendLog("[anyway]   \(note)") }
+        logResolverOverlaps(payload.domains)
+        // Before either transport launches, so a session never runs without the record
+        // its live updates start from. The host-name lookups are kept so an update can
+        // reuse them instead of resolving again. `routeOwner` says this session's
+        // installed files are the current ones, whose wrapper keeps anyway-dnsroute
+        // running from connect to disconnect, so the app may restart a lost owner
+        // (AppDelegate's refresh poll); with older files no owner is expected.
+        LiveSplit.Record(profileID: profile.id, mode: payload.mode, hostRoutes: payload.hostRoutes,
+                         routes: payload.routes, domains: payload.domains,
+                         localProxy: payload.localProxy,
+                         routeOwner: supportCurrent,
+                         localNetwork: profile.lanAccess.autoAddLocalSubnet).save(path: liveRecordFile.path)
+        let mode = payload.mode.rawValue
+        let proxyArg = payload.localProxy ? "1" : "0"
+
         // Daemon path: no shell, no temp cookie file, no sudo. The cookie goes
         // straight down the XPC channel into openconnect's stdin.
         if transport == .daemon {
-            let expandedForDaemon = expandExceptionRoutes(profile.lanAccess.manualExceptionRoutes)
-            for note in expandedForDaemon.notes { appendLog("[anyway]   exception route: \(note)") }
             let result = PrivilegedClient.shared.startTunnel(
                 protocolName: proto, host: host, fingerprint: fingerprint, resolve: resolve,
                 autoAddLocalSubnet: profile.lanAccess.autoAddLocalSubnet,
-                exceptionRoutes: expandedForDaemon.routes,
+                splitMode: mode, routes: payload.routes, domains: payload.domains,
+                localProxy: payload.localProxy,
                 logPath: logFile.path, cookie: cookie)
             appendLog("[anyway] privileged daemon: \(result.message)")
             if result.ok { return nil }
+            // A validation or gating refusal is final. The sudo helper would refuse
+            // the same request, and the interactive path has no root-side gate at all,
+            // so falling back could run Include mode through an old wrapper.
+            let refusedPrefix = "refused: "
+            if result.message.hasPrefix(refusedPrefix) {
+                let why = String(result.message.dropFirst(refusedPrefix.count))
+                appendLog("[anyway] daemon refused the tunnel; not falling back to sudo")
+                return why
+            }
             // Fall through to the sudo paths rather than failing outright.
             appendLog("[anyway] daemon start failed — falling back to sudo")
             invalidateTransportCache()
@@ -714,10 +719,10 @@ final class VPNRunner {
         // No vpncScriptPath() here any more: the interactive path now passes the
         // root-owned PrivilegedInstaller.vpncScript, so the discovered Homebrew
         // location is not what gets handed to a root openconnect.
-        let expanded = expandExceptionRoutes(profile.lanAccess.manualExceptionRoutes)
-        for note in expanded.notes { appendLog("[anyway]   exception route: \(note)") }
-        let excRoutes = expanded.routes.joined(separator: ",")
-        let excArg = excRoutes.isEmpty ? "-" : excRoutes
+        let routesCSV = payload.routes.joined(separator: ",")
+        let routesArg = routesCSV.isEmpty ? "-" : routesCSV
+        let domainsCSV = payload.domains.joined(separator: ",")
+        let domainsArg = domainsCSV.isEmpty ? "-" : domainsCSV
         let logPath = logFile.path
 
         let cmd: String
@@ -733,7 +738,8 @@ final class VPNRunner {
             // covers the case where the redirect itself fails.
             cmd = "C=\(shq(cookieTmp.path)); trap 'rm -f \"$C\"' EXIT; exec < \"$C\"; rm -f \"$C\"; " +
                   "exec sudo \(shq(rootHelper)) tunnel \(shq(proto)) \(shq(fingerprint)) \(shq(resolve)) " +
-                  "\(shq(host)) \(shq(autoSubnet)) \(shq(excArg)) " +
+                  "\(shq(host)) \(shq(autoSubnet)) \(shq(routesArg)) " +
+                  "\(shq(mode)) \(shq(domainsArg)) \(shq(proxyArg)) " +
                   ">> \(shq(logPath)) 2>&1"
         } else {
             // Last resort: no daemon, no sudo-granted helper. openconnect runs as
@@ -763,9 +769,18 @@ final class VPNRunner {
             if fingerprint != "-" { a += " --servercert=\(shq(fingerprint))" }
             if resolve != "-" { a += " --resolve=\(shq(resolve))" }
             a += " --script=\(shq(PrivilegedInstaller.routeWrapper)) \(shq(host))"
-            let envp = "ANYWAY_AUTO_SUBNET=\(shq(autoSubnet)) "
+            // The same five split variables the daemon and the helper set. This path
+            // has no root-side gate, so connect()'s Include check is the only one in
+            // front of it (and the new wrapper checks its own preconditions).
+            let routesVar = payload.mode == .include ? "ANYWAY_INCLUDE_ROUTES" : "ANYWAY_EXCEPTION_ROUTES"
+            var envp = "ANYWAY_AUTO_SUBNET=\(shq(autoSubnet)) "
                      + "ANYWAY_VPNC_SCRIPT=\(shq(PrivilegedInstaller.vpncScript)) "
-                     + "ANYWAY_EXCEPTION_ROUTES=\(shq(excRoutes.replacingOccurrences(of: ",", with: " "))) "
+                     + "ANYWAY_SPLIT_MODE=\(shq(mode)) "
+                     + "\(routesVar)=\(shq(payload.routes.joined(separator: " "))) "
+                     + "ANYWAY_LOCAL_PROXY=\(shq(proxyArg)) "
+            if !payload.domains.isEmpty {
+                envp += "ANYWAY_SPLIT_DOMAINS=\(shq(payload.domains.joined(separator: " "))) "
+            }
             cmd = "C=\(shq(cookieTmp.path)); trap 'rm -f \"$C\"' EXIT; exec < \"$C\"; rm -f \"$C\"; " +
                   "exec sudo \(envp)\(shq(oc)) \(a) >> \(shq(logPath)) 2>&1"
         }
@@ -777,6 +792,105 @@ final class VPNRunner {
         try? task.run()
         task.waitUntilExit()
         return nil
+    }
+
+    /// Logs every listed domain that an /etc/resolver file also covers: a file named
+    /// D, or one whose name ends in "." + D. The system sends those names to the
+    /// file's resolver, not to the forwarder, so they get no dynamic route (static
+    /// entries are unaffected). File names only, never their contents; an unreadable
+    /// directory is ignored.
+    private func logResolverOverlaps(_ domains: [String]) {
+        guard !domains.isEmpty,
+              let files = try? FileManager.default.contentsOfDirectory(atPath: "/etc/resolver")
+        else { return }
+        for domain in domains {
+            for file in files.sorted() where SplitTunnelRules.domainMatches(file, [domain]) != nil {
+                appendLog("[anyway]   \(domain) is handled by /etc/resolver/\(file), so it isn't routed by name")
+            }
+        }
+    }
+
+    // MARK: - Live split updates
+
+    func loadLiveRecord() -> LiveSplit.Record? {
+        LiveSplit.Record.load(path: liveRecordFile.path)
+    }
+
+    /// Interactive sudo has no live path: it would prompt on every edit, and
+    /// unattended it can't authenticate at all.
+    func liveTransportAvailable() -> Bool {
+        privilegedTransport() != .interactiveSudo
+    }
+
+    /// Sends a live list update to the running session. Blocking (the wrapper can take
+    /// seconds), so never call it on the main thread.
+    func applyLiveSplit(_ p: SplitPayload) -> (ok: Bool, message: String) {
+        appendLog("[anyway] live update: \(p.routes.count) routes, \(p.domains.count) domains, "
+                + "proxy \(p.localProxy ? "on" : "off")")
+        for note in p.notes { appendLog("[anyway]   \(note)") }
+        var result: (ok: Bool, message: String)?
+        if privilegedTransport() == .daemon {
+            result = PrivilegedClient.shared.updateSplit(
+                splitMode: p.mode.rawValue, routes: p.routes, domains: p.domains,
+                localProxy: p.localProxy, logPath: logFile.path)
+            if result == nil {
+                // No answer is a transport failure, not a refusal: the helper can try.
+                // A reply, refusal or not, is final, as for startTunnel.
+                appendLog("[anyway] live update: the privileged daemon did not respond — trying the root helper")
+                invalidateTransportCache()
+            }
+        }
+        if result == nil {
+            result = helperIsUsable()
+                ? runHelperLiveSplit(p)
+                : (false, "no privileged method can reach the running VPN")
+        }
+        var (ok, message) = result ?? (false, "no privileged method can reach the running VPN")
+        let refusedPrefix = "refused: "
+        if message.hasPrefix(refusedPrefix) { message = String(message.dropFirst(refusedPrefix.count)) }
+        if ok, var record = loadLiveRecord() {
+            // Only an existing record: a disconnect that removed it while this ran
+            // must not have it written back.
+            record.routes = p.routes
+            record.domains = p.domains
+            record.localProxy = p.localProxy
+            record.save(path: liveRecordFile.path)
+        }
+        appendLog(ok ? "[anyway] live update: applied" : "[anyway] live update: not applied: \(message)")
+        return (ok, message)
+    }
+
+    /// The helper execs the wrapper, so its exit status is the wrapper's. Output goes
+    /// to the log as a file, not to a pipe read here: a forwarder the update starts
+    /// inherits it and would hold a pipe open for the whole session.
+    private func runHelperLiveSplit(_ p: SplitPayload) -> (ok: Bool, message: String) {
+        let routes = p.routes.isEmpty ? "-" : p.routes.joined(separator: ",")
+        let domains = p.domains.isEmpty ? "-" : p.domains.joined(separator: ",")
+        let cmd = "sudo -n \(shq(rootHelper)) update-split \(shq(p.mode.rawValue)) \(shq(routes)) "
+                + "\(shq(domains)) \(p.localProxy ? "1" : "0") </dev/null >> \(shq(logFile.path)) 2>&1; echo $?"
+        let logStart = logSize()
+        let out = shellCapture("/bin/sh", ["-c", cmd])
+        guard let last = out.split(whereSeparator: { $0.isNewline }).last,
+              let status = Int32(last.trimmingCharacters(in: .whitespaces)) else {
+            return (false, "the root helper did not report a status")
+        }
+        let appended = status == 0 ? "" : logTail(from: logStart)
+        return (status == 0, LiveSplit.helperText(status: status, appendedLog: appended))
+    }
+    private func logSize() -> UInt64 {
+        ((try? FileManager.default.attributesOfItem(atPath: logFile.path))?[.size] as? NSNumber)?
+            .uint64Value ?? 0
+    }
+    /// What was appended to the log since `offset`, at most 64 KiB of it; empty when
+    /// the log was replaced or shrank meanwhile.
+    private func logTail(from offset: UInt64) -> String {
+        guard let h = try? FileHandle(forReadingFrom: logFile) else { return "" }
+        defer { try? h.close() }
+        guard let end = try? h.seekToEnd(), end > offset else { return "" }
+        let start = max(offset, end > 65_536 ? end - 65_536 : 0)
+        guard (try? h.seek(toOffset: start)) != nil,
+              let data = try? h.read(upToCount: Int(end - start)) else { return "" }
+        return String(decoding: data, as: UTF8.self)
     }
 
     // MARK: - Disconnect
@@ -793,7 +907,7 @@ final class VPNRunner {
             let result = PrivilegedClient.shared.stopTunnel()
             appendLog("[anyway] privileged daemon stop: \(result.message)")
             if result.ok {
-                try? FileManager.default.removeItem(at: endpointFile)
+                removeSessionFiles()
                 return
             }
             appendLog("[anyway] daemon stop failed — falling back to sudo")
@@ -827,7 +941,13 @@ final class VPNRunner {
             }
         }
         try? FileManager.default.removeItem(at: pidFile)
+        removeSessionFiles()
+    }
+
+    /// The endpoint file and the live record describe one session, so they go together.
+    private func removeSessionFiles() {
         try? FileManager.default.removeItem(at: endpointFile)
+        try? FileManager.default.removeItem(at: liveRecordFile)
     }
 
     // MARK: - Helpers
@@ -850,8 +970,21 @@ final class VPNRunner {
         return String(data: data.subdata(in: offset..<data.count), encoding: .utf8) ?? ""
     }
 
-    private func truncateLog() {
-        try? Data().write(to: logFile, options: .atomic)
+    /// A new session's log, once per connect where the log was cleared before: the
+    /// last two sessions' files become openconnect.log.1 and .2 (SessionLog.rotate, by
+    /// renaming, keeping the file's mode), and the new file starts with the header the
+    /// Logs tab and get_logs read the session's start and endpoint from. A new file is
+    /// also what tells the daemon a new session started (it rotates the helper log once
+    /// per new openconnect.log).
+    private func startSessionLog(profile: Profile, endpoint ep: Endpoint) {
+        let failure = SessionLog.rotate(logFile)
+        if failure != nil {
+            // Not rotated: this session still starts in an empty file, as before.
+            try? Data().write(to: logFile, options: .atomic)
+        }
+        appendLog(SessionLog.header(start: Date(), mode: profile.lanAccess.splitMode.rawValue,
+                                    host: ep.host, name: ep.label))
+        if let failure { appendLog("[anyway] connection log not rotated: \(failure)") }
     }
 
     // Append a diagnostic line. Phase 1 runs entirely in-process, so without
@@ -863,6 +996,12 @@ final class VPNRunner {
         return f
     }()
 
+    /// The Local VPN proxy's per-connection lines ([anyway-proxy] …), from its session
+    /// threads.
+    func appendProxyLog(_ line: String) {
+        Self.proxyLogQueue.async { self.appendLog(line) }
+    }
+    private static let proxyLogQueue = DispatchQueue(label: "VPNRunner.proxyLog")
     private func appendLog(_ text: String) {
         // Stamp every line, not just the first: these are interleaved with
         // openconnect's own output, and correlating them needs a clock.

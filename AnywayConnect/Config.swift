@@ -43,15 +43,111 @@ struct Endpoint: Codable, Equatable {
     }
 }
 
-struct LANAccess: Codable {
-    var autoAddLocalSubnet: Bool = false
-    var manualExceptionRoutes: [String] = []
+/// The Local VPN proxy add-on: a SOCKS5 listener on loopback that sends each
+/// connection through the tunnel or directly, by its rules. Off by default.
+struct LocalProxySettings: Codable, Equatable {
+    static let defaultPort = 11080
+
+    var enabled: Bool = false
+    var port: Int = LocalProxySettings.defaultPort
+    /// The proxy's own ordered rules; the first match decides.
+    var rules: [ProxyRule] = []
+    /// What the proxy does when no rule matches.
+    var defaultAction: ProxyAction = .direct
+    /// The rules' format. Absent (0) means the profile predates the rules, and
+    /// LANAccess migrates them from the mode's routing list.
+    var rulesVersion: Int = ProxyRules.currentVersion
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, port, rules, defaultAction, rulesVersion
+    }
 
     init() {}
+    /// Tolerant like everything else in the config. A port outside 1024...65535 is
+    /// replaced rather than rejected: below 1024 needs root to bind, and one bad field
+    /// must not fail the whole load.
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        enabled = (try? c.decodeIfPresent(Bool.self, forKey: .enabled)) ?? false
+        let p = (try? c.decodeIfPresent(Int.self, forKey: .port)) ?? Self.defaultPort
+        if (1024...65535).contains(p) {
+            port = p
+        } else {
+            NSLog("AnywayConnect: localProxy.port \(p) out of range; using \(Self.defaultPort)")
+            port = Self.defaultPort
+        }
+        rules = (try? c.decodeIfPresent([ProxyRule].self, forKey: .rules)) ?? []
+        // Decoded as a String so an unknown value can't throw. Unknown falls back to
+        // Proxy, the direction that keeps traffic in the VPN.
+        if let raw = try? c.decodeIfPresent(String.self, forKey: .defaultAction) {
+            if let a = ProxyAction(rawValue: raw) {
+                defaultAction = a
+            } else {
+                NSLog("AnywayConnect: unknown localProxy.defaultAction '\(raw)'; using proxy")
+                defaultAction = .proxy
+            }
+        } else {
+            defaultAction = .direct
+        }
+        rulesVersion = (try? c.decodeIfPresent(Int.self, forKey: .rulesVersion)) ?? 0
+    }
+
+    /// Start the rules from the routing list of a profile saved before they existed.
+    mutating func adoptLegacyRules(mode: SplitMode, exclude: [String], include: [String]) {
+        let m = ProxyRules.migrated(mode: mode, exclude: exclude, include: include)
+        rules = m.rules
+        defaultAction = m.defaultAction
+        rulesVersion = ProxyRules.currentVersion
+    }
+}
+
+struct LANAccess: Codable, Equatable {
+    var autoAddLocalSubnet: Bool = false
+    /// The Exclude list. Its key predates Include mode and is unchanged, so a
+    /// downgraded app still reads it.
+    var manualExceptionRoutes: [String] = []
+    var splitMode: SplitMode = .exclude
+    /// The Include list. One list per mode, so switching modes loses neither.
+    var includeRoutes: [String] = []
+    var localProxy: LocalProxySettings = LocalProxySettings()
+
+    init() {}
+    /// Encoding stays synthesised, so the next save() writes the new keys with their
+    /// defaults. Every new key is optional on decode, so an older file needs no rewrite.
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         autoAddLocalSubnet = try c.decodeIfPresent(Bool.self, forKey: .autoAddLocalSubnet) ?? false
         manualExceptionRoutes = try c.decodeIfPresent([String].self, forKey: .manualExceptionRoutes) ?? []
+        // Decoded as a String rather than as SplitMode so an unknown value can't throw.
+        // Falling back to Exclude is the full-tunnel direction: it never sends more
+        // traffic outside the VPN than the user intended.
+        if let raw = try? c.decodeIfPresent(String.self, forKey: .splitMode) {
+            if let m = SplitMode(rawValue: raw) {
+                splitMode = m
+            } else {
+                NSLog("AnywayConnect: unknown splitMode '\(raw)'; using exclude")
+                splitMode = .exclude
+            }
+        } else {
+            splitMode = .exclude
+        }
+        includeRoutes = (try? c.decodeIfPresent([String].self, forKey: .includeRoutes)) ?? []
+        let decodedProxy = try? c.decodeIfPresent(LocalProxySettings.self, forKey: .localProxy)
+        localProxy = decodedProxy ?? LocalProxySettings()
+        // Saved before the proxy had its own rules: start them from the mode's list,
+        // once. The next save writes rulesVersion, so later list edits never touch them.
+        if decodedProxy == nil || localProxy.rulesVersion < 1 {
+            localProxy.adoptLegacyRules(mode: splitMode, exclude: manualExceptionRoutes,
+                                        include: includeRoutes)
+        }
+    }
+
+    /// What a profile saved without any lanAccess key gets: Exclude with an empty
+    /// list, so its proxy rules are none and the Default is Proxy, as its routing was.
+    static var legacyDefault: LANAccess {
+        var la = LANAccess()
+        la.localProxy.adoptLegacyRules(mode: .exclude, exclude: [], include: [])
+        return la
     }
 }
 
@@ -83,7 +179,7 @@ struct Profile: Codable, Equatable {
         authgroup = try c.decodeIfPresent(String.self, forKey: .authgroup) ?? ""
         csdEnabled = try c.decodeIfPresent(Bool.self, forKey: .csdEnabled) ?? false
         csdWrapper = try c.decodeIfPresent(String.self, forKey: .csdWrapper) ?? ""
-        lanAccess = try c.decodeIfPresent(LANAccess.self, forKey: .lanAccess) ?? LANAccess()
+        lanAccess = try c.decodeIfPresent(LANAccess.self, forKey: .lanAccess) ?? LANAccess.legacyDefault
         endpoints = try c.decodeIfPresent([Endpoint].self, forKey: .endpoints) ?? []
     }
 
@@ -236,7 +332,9 @@ final class ConfigStore {
     // v1 shape: { openconnectPath, csdWrapper, vpncScript, externalBrowser,
     //             settings:{protocol,authgroup,lanAccess,menubar,autoReconnect,favorites},
     //             endpoints:[{key,label,host}] }
-    private static func migrateV1(_ data: Data) -> AppConfig? {
+    // Internal rather than private only so test/split-tunnel can call it on literal
+    // Data. It does no file I/O.
+    static func migrateV1(_ data: Data) -> AppConfig? {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
 
         // Refuse anything that isn't actually v1.
@@ -279,6 +377,9 @@ final class ConfigStore {
             p.lanAccess.autoAddLocalSubnet = lan["autoAddLocalSubnet"] as? Bool ?? false
             p.lanAccess.manualExceptionRoutes = lan["manualExceptionRoutes"] as? [String] ?? []
         }
+        p.lanAccess.localProxy.adoptLegacyRules(mode: p.lanAccess.splitMode,
+                                                exclude: p.lanAccess.manualExceptionRoutes,
+                                                include: p.lanAccess.includeRoutes)
         let favs = Set(settings["favorites"] as? [String] ?? [])
         if let eps = obj["endpoints"] as? [[String: Any]] {
             p.endpoints = eps.compactMap { e in

@@ -14,9 +14,10 @@
 # stops rather than running a binary that still carries the production identity.
 #
 # What it checks (test/mcp-driver.py protocol): the legacy handshake, the 2026-07-28
-# per-request flow, the era-routing rule and its ambiguous cases, the seven tools'
-# schemas and annotations, JSON-RPC errors, notifications getting no reply, argument
-# validation, an oversized line, and a clean exit on stdin EOF.
+# per-request flow, the era-routing rule and its ambiguous cases, the twelve tools'
+# schemas and annotations, each tool's permission category (_meta and the description's
+# last sentence) and the instructions naming the levels, JSON-RPC errors, notifications
+# getting no reply, argument validation, an oversized line, and a clean exit on stdin EOF.
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="${1:-$ROOT/AnywayConnect.app}"

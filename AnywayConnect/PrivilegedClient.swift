@@ -239,7 +239,7 @@ final class PrivilegedClient {
     /// mismatch could never be observed. Overriding only the app's expectation
     /// produces a genuine version disagreement against the real installed daemon:
     ///
-    ///   defaults write me.kairyu.anywayconnect DebugExpectedProtocolVersion 4
+    ///   defaults write me.kairyu.anywayconnect DebugExpectedProtocolVersion 5
     ///   defaults delete me.kairyu.anywayconnect DebugExpectedProtocolVersion
     ///
     /// Values below the real version are ignored: the override exists to demand
@@ -283,7 +283,8 @@ final class PrivilegedClient {
         switch probed {
         case .none:
             result = .unreachable
-        case .some(let v) where v >= expectedProtocolVersion:
+        case .some(let v) where daemonIsCurrent(version: v, expected: expectedProtocolVersion,
+                                                runsBundledBuild: runningDaemonIsBundledBuild()):
             result = .current(version: v)
         case .some(let v):
             result = .outdated(version: v, expected: expectedProtocolVersion)
@@ -305,20 +306,67 @@ final class PrivilegedClient {
     func isUsable() -> Bool {
         guard status == .enabled else { return false }
         guard let version = daemonVersion() else { return false }
-        return version >= expectedProtocolVersion
+        return daemonIsCurrent(version: version, expected: expectedProtocolVersion,
+                               runsBundledBuild: runningDaemonIsBundledBuild())
+    }
+
+    private var lastBuildCheck: (pid: pid_t, runs: Bool?)?
+
+    /// Whether the daemon process that just answered runs the bundle's daemon binary
+    /// (processRunsBinary), nil when that can't be read. A daemon left running from
+    /// another build can answer the same protocol number with different code, so the
+    /// number alone doesn't make it current. Cached per daemon pid, since a process
+    /// can't change its code; a new pid is checked again. Call after an XPC reply.
+    func runningDaemonIsBundledBuild() -> Bool? {
+        lock.lock()
+        let pid = connection?.processIdentifier ?? 0
+        let cached = lastBuildCheck
+        lock.unlock()
+        guard pid > 0 else { return nil }
+        if let c = cached, c.pid == pid { return c.runs }
+        let binary = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/MacOS/\(privilegedDaemonLabel())").path
+        let runs = processRunsBinary(pid: pid, path: binary)
+        if runs == false {
+            NSLog("AnywayConnect: privileged daemon pid \(pid) runs another build than \(binary); "
+                  + "treating it as outdated")
+        }
+        lock.lock()
+        lastBuildCheck = (pid, runs)
+        lock.unlock()
+        return runs
     }
 
     func startTunnel(protocolName: String, host: String, fingerprint: String, resolve: String,
-                     autoAddLocalSubnet: Bool, exceptionRoutes: [String],
+                     autoAddLocalSubnet: Bool, splitMode: String, routes: [String],
+                     domains: [String], localProxy: Bool,
                      logPath: String, cookie: String) -> (ok: Bool, message: String) {
         let result: (Bool, String)? = call(timeout: 20) { proxy, done in
             proxy.startTunnel(protocolName: protocolName, host: host, fingerprint: fingerprint,
                               resolve: resolve, autoAddLocalSubnet: autoAddLocalSubnet,
-                              exceptionRoutes: exceptionRoutes, logPath: logPath,
+                              splitMode: splitMode, routes: routes, domains: domains,
+                              localProxy: localProxy, logPath: logPath,
                               cookie: cookie) { ok, message in done((ok, message)) }
         }
         guard let result = result else { return (false, "privileged daemon did not respond") }
         return result
+    }
+
+    /// Apply a changed split list to the running tunnel. nil when the daemon did not
+    /// answer (transport failure or timeout), so the caller can try the sudo helper;
+    /// otherwise the daemon's reply, `refused: ` prefixed for a final refusal.
+    ///
+    /// 40 s: the daemon allows the wrapper 30 s and 3 more after SIGTERM.
+    func updateSplit(splitMode: String, routes: [String], domains: [String],
+                     localProxy: Bool, logPath: String) -> (ok: Bool, message: String)? {
+        let result: (Bool, String)? = call(timeout: 40) { proxy, done in
+            proxy.updateSplit(splitMode: splitMode, routes: routes, domains: domains,
+                              localProxy: localProxy, logPath: logPath) { ok, message in
+                done((ok, message))
+            }
+        }
+        guard let result = result else { return nil }
+        return (result.0, result.1)
     }
 
     func stopTunnel() -> (ok: Bool, message: String) {

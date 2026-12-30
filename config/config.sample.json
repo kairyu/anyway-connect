@@ -1,5 +1,5 @@
 {
-  "_comment": "Reference for the AnywayConnect config format (schema version 2). The app does NOT install or seed this file — a fresh install starts with zero profiles. Copy it to ~/.config/anyway-connect/config.json only if you would rather hand-write a profile than use Settings. Fully generic: no vendor defaults.",
+  "_comment": "Reference for the AnywayConnect config format (schema version 2). The app does NOT install or seed this file — a fresh install starts with zero profiles. Copy it to ~/.config/anyway-connect/config.json only if you would rather hand-write a profile than use Settings. Fully generic: no vendor defaults. In lanAccess, manualExceptionRoutes is the Exclude-mode list (bypass the VPN) and includeRoutes the Include-mode list (only these go through the VPN); entries are IPv4 addresses, CIDRs, domains, or *.domain / .domain for a domain and all its subdomains. Missing keys mean splitMode exclude, an empty includeRoutes and the local proxy off, so older configs behave exactly as before. localProxy.rules is the Local VPN proxy's own ordered list, independent of the mode, applied by the SOCKS proxy to every connection: the first matching rule decides, proxy sends the connection through the VPN (refused while it is down) and direct sends it out over the physical network; defaultAction covers everything no rule matches. rulesVersion marks the rules format; a localProxy without it is migrated once from the mode's list.",
   "version": 2,
   "general": {
     "_comment": "Blank paths mean auto-detect.",
@@ -28,9 +28,31 @@
       "csdWrapper": "",
       "lanAccess": {
         "autoAddLocalSubnet": true,
+        "splitMode": "exclude",
         "manualExceptionRoutes": [
-          "192.168.50.0/24"
-        ]
+          "192.168.50.0/24",
+          "*.video.example.com"
+        ],
+        "includeRoutes": [
+          "10.0.0.0/8",
+          "*.corp.example"
+        ],
+        "localProxy": {
+          "enabled": false,
+          "port": 11080,
+          "rulesVersion": 1,
+          "rules": [
+            {
+              "pattern": "*.corp.example",
+              "action": "proxy"
+            },
+            {
+              "pattern": "10.0.0.0/8",
+              "action": "proxy"
+            }
+          ],
+          "defaultAction": "direct"
+        }
       },
       "endpoints": [
         {

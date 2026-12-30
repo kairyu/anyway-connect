@@ -1,6 +1,7 @@
 #!/bin/sh
-# Build AnywayConnect.app, including the privileged XPC daemon and the anyway-mcp
-# helper (the stdio MCP server AI clients launch).
+# Build AnywayConnect.app, including the privileged XPC daemon, the anyway-mcp
+# helper (the stdio MCP server AI clients launch) and anyway-dnsroute (the root DNS
+# forwarder the route wrapper starts for split-tunnel domain entries).
 #
 # Signing: SMAppService will only register a daemon whose signature the system
 # trusts, and the XPC listener authenticates its client by code-signing
@@ -41,6 +42,12 @@ HELPER_SRC_DIR="AnywayConnectHelper"
 MCP_BIN="anyway-mcp"
 MCP_ID="${APP_ID}.mcp"
 MCP_SRC_DIR="AnywayConnectMCP"
+# The DNS forwarder. Installed root-owned into /usr/local/libexec/anyway-connect and
+# started only by route-wrapper.sh, so like the MCP helper its file name is free; its
+# identifier is the app's plus ".dnsroute".
+DNSROUTE_BIN="anyway-dnsroute"
+DNSROUTE_ID="${APP_ID}.dnsroute"
+DNSROUTE_SRC_DIR="AnywayDNSRoute"
 
 # --- Deployment target -------------------------------------------------------
 # swiftc with no -target compiles for the TOOLCHAIN's default minimum, not for
@@ -204,6 +211,7 @@ echo "  compiling $HELPER_BIN"
     -framework Foundation \
     -o "$APP/Contents/MacOS/$HELPER_BIN" \
     "$SRC_DIR/PrivilegedProtocol.swift" \
+    "$SRC_DIR/SplitTunnelRules.swift" \
     "$HELPER_SRC_DIR/main.swift"
 
 # --- Compile the MCP helper --------------------------------------------------
@@ -221,6 +229,12 @@ echo "  compiling $MCP_BIN"
     "$SRC_DIR/MCPWire.swift" \
     "$MCP_SRC_DIR/MCPCore.swift" \
     "$MCP_SRC_DIR/main.swift"
+# --- Compile the DNS forwarder -----------------------------------------------
+# The flags and sources are in scripts/dnsroute-build.sh, shared with
+# test/test-support-files.sh so the test compiles it exactly as this does.
+echo "  compiling $DNSROUTE_BIN"
+. scripts/dnsroute-build.sh
+compile_dnsroute "$TARGET" "$APP/Contents/MacOS/$DNSROUTE_BIN" "$SRC_DIR" "$DNSROUTE_SRC_DIR"
 
 # --- Compile the app ---------------------------------------------------------
 echo "  compiling $BIN"
@@ -230,6 +244,7 @@ echo "  compiling $BIN"
 /usr/bin/swiftc -O \
     -target "$TARGET" \
     -framework AppKit -framework Foundation -framework ServiceManagement \
+    -framework SystemConfiguration -framework Security \
     -F "$SPARKLE_TREE" -framework Sparkle \
     -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
     -o "$APP/Contents/MacOS/$BIN" \
@@ -241,21 +256,39 @@ echo "  compiling $BIN"
     "$SRC_DIR/AuthGroupSheet.swift" \
     "$SRC_DIR/PrivilegedInstaller.swift" \
     "$SRC_DIR/PrivilegedRoute.swift" \
+    "$SRC_DIR/SplitTunnelRules.swift" \
+    "$SRC_DIR/ProxyRules.swift" \
+    "$SRC_DIR/DNSWire.swift" \
+    "$SRC_DIR/ServerRoutes.swift" \
+    "$SRC_DIR/RoutingStatus.swift" \
+    "$SRC_DIR/SplitPayload.swift" \
     "$SRC_DIR/VPNRunner.swift" \
     "$SRC_DIR/AppIcon.swift" \
     "$SRC_DIR/PublicIP.swift" \
     "$SRC_DIR/Updater.swift" \
+    "$SRC_DIR/SupportFileIdentity.swift" \
     "$SRC_DIR/SupportFileRefresh.swift" \
     "$SRC_DIR/MCPWire.swift" \
     "$SRC_DIR/MCPLogRedactor.swift" \
+    "$SRC_DIR/HelperLog.swift" \
     "$SRC_DIR/MCPHostIdentity.swift" \
     "$SRC_DIR/MCPHostApprovals.swift" \
+    "$SRC_DIR/MCPPermissions.swift" \
+    "$SRC_DIR/MCPRouting.swift" \
+    "$SRC_DIR/MCPRoutingConfig.swift" \
     "$SRC_DIR/MCPServer.swift" \
     "$SRC_DIR/MCPApprovalPanel.swift" \
     "$SRC_DIR/MCPClientConfig.swift" \
     "$SRC_DIR/MCPConfigSheet.swift" \
     "$SRC_DIR/MCPAppBridge.swift" \
+    "$SRC_DIR/Reconnect.swift" \
     "$SRC_DIR/AppDelegate.swift" \
+    "$SRC_DIR/LocalProxy.swift" \
+    "$SRC_DIR/LocalProxyClientConfig.swift" \
+    "$SRC_DIR/SystemProxyRestore.swift" \
+    "$SRC_DIR/RoutingSheets.swift" \
+    "$SRC_DIR/StatusWindow.swift" \
+    "$SRC_DIR/ProxyTab.swift" \
     "$SRC_DIR/SettingsWindow.swift" \
     "$SRC_DIR/main.swift"
 
@@ -393,6 +426,12 @@ codesign --force --timestamp --options runtime \
     --identifier "$MCP_ID" \
     --sign "$SIGN_ID" "$APP/Contents/MacOS/$MCP_BIN" 2>&1 |
     grep -v "replacing existing signature" || true
+# The same again for the forwarder: system libraries only, no entitlements.
+echo "  signing $DNSROUTE_BIN"
+codesign --force --timestamp --options runtime \
+    --identifier "$DNSROUTE_ID" \
+    --sign "$SIGN_ID" "$APP/Contents/MacOS/$DNSROUTE_BIN" 2>&1 |
+    grep -v "replacing existing signature" || true
 
 sparkle_sign "$APP" "$SIGN_ID" || exit 1
 
@@ -430,6 +469,7 @@ echo "  verifying"
 codesign --verify --strict --verbose=1 "$APP" 2>&1 | sed 's/^/    /'
 codesign -dv "$APP/Contents/MacOS/$HELPER_BIN" 2>&1 | grep -E "Identifier|TeamIdentifier|Signature" | sed 's/^/    /'
 codesign -dv "$APP/Contents/MacOS/$MCP_BIN" 2>&1 | grep -E "^Identifier" | sed 's/^/    /'
+codesign -dv "$APP/Contents/MacOS/$DNSROUTE_BIN" 2>&1 | grep -E "^Identifier" | sed 's/^/    /'
 
 # --- Swap in ------------------------------------------------------------------
 # Only now, with a signed and verified bundle in hand. `set -e` means any failure

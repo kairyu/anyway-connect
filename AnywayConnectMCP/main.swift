@@ -95,7 +95,7 @@ enum AppLink {
                 return .toolError(restart)
             case "disabled":
                 return .toolError(cantReach)
-            case "approval_pending", "approval_declined", "host_unknown":
+            case "approval_pending", "approval_declined", "host_unknown", "permission_required":
                 // The app's own sentence says what to do; no "code:" prefix.
                 return .toolError(e.message)
             case "malformed":

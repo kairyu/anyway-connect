@@ -26,7 +26,7 @@
 #
 # Covered (test/mcp-driver.py e2e): setting off -> no socket and the "turn it on"
 # error; on -> 700 directory and 600 socket; the legacy and 2026-07-28 flows for all
-# seven tools against the stub, with schema checks; nc -U, a python3 client and an
+# twelve tools against the stub, with schema checks; nc -U, a python3 client and an
 # ad-hoc helper copy all rejected; no TCP listener (lsof); off again -> socket gone;
 # the helper replaced on disk while running -> refused with -67034, then recovers;
 # a modified resource -> still served; get_logs redaction; the rate limit; latency.
@@ -35,11 +35,15 @@
 # started through test/mcp-e2e/launcher.swift copies signed with test identifiers
 # (bin/launcher, launcher-b, launcher-p: Developer ID; launcher-adhoc: ad-hoc). The
 # stub host's prompt is driven through a control file (SIGUSR2), its approvals store
-# is $E2E/state/approved-hosts.json, and it waits 3 s for an answer instead of 25.
-# Suites: first-use prompt shared by concurrent calls, persistence across a host
-# restart, decline, all seven tools gated, same path with a different signature,
-# unsigned hosts by path, a parent that went away, an Apple shell parent, and
-# off/on keeping the answers.
+# is $E2E/state/mcp-permissions.json (v2) with approved-hosts.json beside it as the v1
+# mirror, it waits 3 s for an answer instead of 25, and its out-of-level cooldown is
+# 2 s instead of 60. Suites: first-use prompt shared by concurrent calls, persistence
+# across a host restart, decline, all twelve tools gated, a stored level changed in
+# place, same path with a different signature, unsigned hosts by path, a parent that
+# went away, an Apple shell parent, off/on keeping the answers, and P: permission
+# levels (a Read only client, Allow Once / Deny / cooldown / unanswered / Always Allow
+# on an out-of-level tool, the Custom record and the v1 mirror, a Full control client,
+# and a level chosen at first use that does not cover the first call).
 #
 # Never runs launchctl, defaults, sudo or open, and never computes a path without
 # "mcpe2e" in it. On exit (also INT/TERM): stops the host and any helper it started
@@ -143,9 +147,14 @@ PLIST
     "$ROOT/AnywayConnect/MCPWire.swift" \
     "$ROOT/AnywayConnect/MCPHostIdentity.swift" \
     "$ROOT/AnywayConnect/MCPHostApprovals.swift" \
+    "$ROOT/AnywayConnect/MCPPermissions.swift" \
     "$ROOT/AnywayConnect/MCPServer.swift" \
     "$ROOT/AnywayConnect/MCPLogRedactor.swift" \
+    "$ROOT/AnywayConnect/HelperLog.swift" \
     "$ROOT/AnywayConnect/PrivilegedRoute.swift" \
+    "$ROOT/AnywayConnect/SplitTunnelRules.swift" \
+    "$ROOT/AnywayConnect/ProxyRules.swift" \
+    "$ROOT/AnywayConnect/MCPRouting.swift" \
     "$ROOT/test/mcp-e2e/host.swift"
 cp "$APP/Contents/MacOS/anyway-mcp" "$HOSTAPP/Contents/MacOS/anyway-mcp"
 ditto "$APP/Contents/Frameworks/Sparkle.framework" "$HOSTAPP/Contents/Frameworks/Sparkle.framework"
@@ -196,7 +205,8 @@ echo "identities: helper $HELPER_ID, host $HOST_ID (team $TEAM); ad-hoc copy $AD
 
 # --- Run -------------------------------------------------------------------------
 "$HOSTAPP/Contents/MacOS/host" --log "$ROOT/test/mcp-e2e/fixture.log" \
-    --store "$STORE" --approval-wait 3 --ctl "$CTL" --disabled \
+    --helper-log "$ROOT/test/mcp-e2e/fixture-helper.log" \
+    --store "$STORE" --approval-wait 3 --escalation-cooldown 2 --ctl "$CTL" --disabled \
     > "$E2E/host.out" 2> "$E2E/host.log" &
 HOST_PID=$!
 sleep 1
@@ -205,7 +215,8 @@ grep -q "host: started" "$E2E/host.log" || { cat "$E2E/host.log" >&2; die "the h
 # The restart command: the same argv without --disabled, so the restarted host is on.
 HOST_CMD=$(/usr/bin/python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' \
     "$HOSTAPP/Contents/MacOS/host" --log "$ROOT/test/mcp-e2e/fixture.log" \
-    --store "$STORE" --approval-wait 3 --ctl "$CTL")
+    --helper-log "$ROOT/test/mcp-e2e/fixture-helper.log" \
+    --store "$STORE" --approval-wait 3 --escalation-cooldown 2 --ctl "$CTL")
 
 if /usr/bin/python3 "$ROOT/test/mcp-driver.py" e2e \
         --helper "$HOSTAPP/Contents/MacOS/anyway-mcp" \

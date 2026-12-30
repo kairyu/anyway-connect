@@ -7,15 +7,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var busy = false
     var pollTimer: Timer?
     var settingsWC: SettingsWindowController?
+    var statusWC: StatusWindowController?
 
     var lastEndpointKey: String?
     /// Endpoint a connect is currently heading for, so the menu can mark *which* one
     /// is in progress. `busy` cannot answer that: it is also true while disconnecting,
     /// when nothing is being connected to at all.
     var connectingKey: String?
+    /// The profile that connect runs in, set and cleared with `connectingKey`; nil
+    /// only when idle or during a plain switch's disconnect half. A reconnect names the session's own profile, which
+    /// need not be active even when the active one holds the same endpoint key.
+    var connectingProfileID: String?
     var reconnectAttempts = 0
     var userInitiatedDisconnect = false
     private var busyWatchdog: Timer?
+    /// What connects, disconnects, switches and reconnects call on the tunnel.
+    var runner: SessionRunner = VPNRunner.shared
+    /// The profile the connected session was started with, from its live record;
+    /// read on each refresh while connected, nil otherwise. Reconnect uses it.
+    private(set) var sessionProfileID: String?
 
     /// The "Public IP" row. Created at launch, not lazily, so its idea of whether the
     /// setting is on starts from the config as loaded rather than from whenever the
@@ -34,16 +44,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var mcpApprovals: MCPHostApprovals?
     /// Asks once per new build to refresh stale root-owned files; see SupportFileRefresh.
     var supportRefresh: SupportFileRefresh.Coordinator?
+    /// The Local VPN proxy. Listens only while the active profile's switch is on;
+    /// see syncProxy().
+    let localProxy = LocalVPNProxy()
+    /// The Status window's Traffic row: the tunnel's counters and speed between refreshes.
+    let trafficMeter = TunnelTrafficMeter()
+    /// The route wrapper's session file for the tunnel that is up, read on each
+    /// status poll; nil while disconnected or when the file is missing or unreadable.
+    private var splitSession: SplitSession?
+    /// The session the route-owner-down or "domain routing isn't running" notification
+    /// was last shown for, so each tunnel says it once rather than on every poll.
+    private var dnsrouteNotifiedPID: Int32?
+    /// The session's route owner didn't start or confirm (session `route_owner down`):
+    /// none of the list's routes, static or domain, are in place.
+    static let routeOwnerDownText = "Your routing list isn't applied — see Status"
     /// Finds the row in a menu that is already open, so a lookup landing while the
     /// user is looking at it updates in place.
-    private static let publicIPTag = 0x1919
+    /// The first public IP row's tag; a second row (split routing) is this + 1.
+    static let publicIPTag = 0x1919
+    /// "Status…" is ⌘I: the Mac's key for an info or inspector window (Get Info,
+    /// Show Inspector), a single letter like the menu's ⌘R, ⌘D, ⌘, and ⌘Q, and not
+    /// already used by any of them. ⌘S reads as Save.
+    static let statusKey = "i"
+    /// "Reconnect" is ⇧⌘D: Disconnect's key with Shift, since a reconnect is a
+    /// disconnect and a connect in a row, the way ⇧⌘Z (Redo) and ⇧⌘S (Save As) are
+    /// the related action of the unshifted key. Not ⌘R, which is Refresh status.
+    /// The connected gateway's row: labelled, like every other informational row, and
+    /// with a server on a network line rather than "network", whose globe-like grid
+    /// read as one more public IP row beside the globe there.
+    static let gatewaySymbol = "externaldrive.connected.to.line.below"
+    static func gatewayTitle(_ host: String) -> String { "Gateway: \(host)" }
+    static let reconnectKey = "d"
+    static let reconnectModifiers: NSEvent.ModifierFlags = [.command, .shift]
     /// The top-level menu on screen, if any. Not necessarily `statusItem.menu`, which a
     /// connect or disconnect completing replaces while the menu is open. Weak: AppKit
     /// holds the menu while it is open.
     private weak var openMenu: NSMenu?
+    /// Live split-tunnel updates: when to evaluate (debounce, the connect-complete
+    /// trigger, one at a time, the single retry, the forced resend after a lost route
+    /// owner) is LiveSplitScheduler's; this class only supplies the Timer and the
+    /// evaluation.
+    private lazy var liveSplit = LiveSplitScheduler(
+        schedule: { delay, block in
+            let timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { _ in block() }
+            return { timer.invalidate() }
+        },
+        evaluate: { [weak self] force, done in
+            guard let self else { return done(false) }
+            self.evaluateLiveSplit(force: force, done: done)
+        })
+    private let liveSplitQueue = DispatchQueue(label: "com.kairyu.anywayconnect.live-split")
+    /// What Settings ▸ Profiles ▸ Routing says about the last change to the session's
+    /// profile: why it isn't live, or that it was applied. nil when there is nothing
+    /// to say or no session.
+    private(set) var liveNote: (profileID: String, text: String)?
+    /// Saved config changes and the last evaluation's outcome, for the MCP routing
+    /// tools: how a write knows when its own change has been evaluated.
+    private(set) var liveLog = LiveOutcomeLog()
+    /// What the Status window and the Routing tab's per-entry status read about the
+    /// connected session: files the root side writes 0644, the live record, the kernel
+    /// routing table and the log's pre-route lines. nil while disconnected.
+    private(set) var routingInputs: RoutingLiveInputs?
+    /// Its own queue, not liveSplitQueue: an update holds that one for seconds, and the
+    /// status shown meanwhile should still move.
+    private let routingInputsQueue = DispatchQueue(label: "com.kairyu.anywayconnect.routing-inputs",
+                                                   qos: .utility)
+    /// One read at a time; a request while one runs is folded into one more read.
+    private var routingInputsReading = false
+    private var routingInputsAgain = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        // An accessory app shows no menu bar, but AppKit still routes ⌘X/⌘C/⌘V/⌘A/⌘Z
+        // through NSApp.mainMenu's key equivalents. Without an Edit menu there, those
+        // shortcuts do nothing in Settings' text fields and table cells, while the
+        // right-click menu still works, which is how this was noticed.
+        NSApp.mainMenu = Self.hiddenMainMenu()
 
         // Enforced here, not in main.swift, because a redundant launch now asks the user
         // what to do — and NSAlert cannot present until AppKit has finished launching.
@@ -83,7 +159,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 answer(r == .alertFirstButtonReturn)
             })
         supportRefresh?.checkAfterLaunch(isBusy: { [weak self] in self?.busy ?? false })
-        publicIP = PublicIPMonitor(isEnabled: { ConfigStore.shared.config.general.menubar.showPublicIP })
+        // With split routing a lookup asks for both addresses, each over its own
+        // interface (PublicIPPlan); the plan is read off the main thread, from the
+        // session file and the kernel's routes, when the lookup starts.
+        publicIP = PublicIPMonitor(
+            isEnabled: { ConfigStore.shared.config.general.menubar.showPublicIP },
+            fetcher: { [weak self] done in
+                var connected = false
+                if case .connected = self?.state { connected = true }
+                let runner = VPNRunner.shared
+                DispatchQueue.global(qos: .utility).async {
+                    var plan = PublicIPPlan.single
+                    if connected, let session = ServerRoutes.loadSession(), splitSessionIsLive(session.vpnpid) {
+                        plan = PublicIPPlan.make(session: session, record: runner.loadLiveRecord(),
+                                                 kernel: KernelRoutes.read())
+                    }
+                    PublicIPReading.lookup(plan: plan, fetch: PublicIPLookup.fetch(route:completion:),
+                                           completion: done)
+                }
+            })
         publicIP.onChange = { [weak self] in self?.publicIPDidChange() }
         // Settings writes the checkbox through ConfigStore; listening here catches the
         // change wherever it came from, so switching on looks up straight away and
@@ -98,6 +192,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // log to tell "no image" apart from "placed off-screen" without guesswork.
         statusItem.isVisible = true
         refresh()
+        // Status changes rebuild the menu, whose proxy row reports them. Async on the
+        // main queue, so never before the status item exists.
+        localProxy.onStatusChange = { [weak self] _ in self?.rebuildMenu() }
+        // One line per connection decided, rate-limited, in the connection log.
+        localProxy.onLog = { line in VPNRunner.shared.appendProxyLog(line) }
+        syncProxy()
+        restoreOldSystemProxy()
         // After refresh(), not before: refresh() is what installs the image, so logging
         // any earlier always reports image=false and says nothing.
         // Checked once, late. The frame is zero-height at launch and macOS can take a
@@ -127,10 +228,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // a half-launched app. No socket is created while the setting is off.
         // The approvals file sits beside the socket. Without an identity the server never
         // listens; without a home the answers are kept in memory for this run only.
-        var store: MCPApprovalStore?
+        var store: MCPPermissionStore?
         if let id = MCPIdentity.appSide(currentCodeIdentity()) {
             if let home = MCPPaths.passwdHome() {
-                store = MCPApprovalStore(path: MCPPaths.approvalStorePath(appIdentifier: id.base, home: home))
+                store = MCPPermissionStore(path: MCPPaths.permissionStorePath(appIdentifier: id.base, home: home),
+                                           legacyPath: MCPPaths.approvalStorePath(appIdentifier: id.base, home: home))
             } else {
                 NSLog("AnywayConnect MCP: no home directory; approvals are kept in memory only")
             }
@@ -339,7 +441,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // menu bar route.
         appItem.submenu = buildMenu()
         main.addItem(appItem)
+        main.addItem(Self.fileMenuItem())
+        main.addItem(Self.editMenuItem())
         NSApp.mainMenu = main
+    }
+
+    /// The menu bar an accessory app never shows: an empty app menu, then File and
+    /// Edit, so ⌘W and the standard editing shortcuts reach the key window and the
+    /// first responder.
+    static func hiddenMainMenu() -> NSMenu {
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        appItem.submenu = NSMenu()
+        main.addItem(appItem)
+        main.addItem(fileMenuItem())
+        main.addItem(editMenuItem())
+        return main
+    }
+
+    /// File ▸ Close (⌘W). A window's ⌘W is a main-menu key equivalent; without this
+    /// item nothing answers it, so the Status and Settings windows didn't close. The
+    /// nil target sends performClose(_:) to the key window, which closes it as its
+    /// close button does (windowWillClose runs, timers stop).
+    static func fileMenuItem() -> NSMenuItem {
+        let file = NSMenu(title: "File")
+        file.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let item = NSMenuItem()
+        item.submenu = file
+        return item
+    }
+
+    /// The standard Edit menu. Each item targets the first responder (nil target), so
+    /// whichever field or table cell is being edited handles it, as in any Mac app.
+    static func editMenuItem() -> NSMenuItem {
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redo = edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let item = NSMenuItem()
+        item.submenu = edit
+        return item
     }
 
     /// The same menu again, for right-click (or press-and-hold) on the Dock icon.
@@ -355,12 +501,204 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if publicIP.syncSetting() { rebuildMenu() }
         // Creates or removes the MCP socket when that setting changed; otherwise nothing.
         mcpServer?.sync()
+        // Profile switches arrive here too: setActiveProfile writes the config.
+        syncProxy()
+        liveLog.configChanged()
+        liveSplit.listChanged()
+        // A saved edit is pending from now on, before the evaluation ~1 s later.
+        settingsWC?.profiles.refreshLiveNote()
     }
 
+    // MARK: - Live split updates
+
+    /// Works out whether the session's profile now asks for something the running VPN
+    /// doesn't have, and sends it. The reads and the update run off the main thread:
+    /// the transport check can cost an XPC round trip or a sudo, the update seconds.
+    /// `force` sends the list even when it is unchanged (a lost route owner). `done`
+    /// is called on the main thread on every path, with whether one more try later can
+    /// succeed; LiveSplitScheduler counts on it to start the next evaluation.
+    private func evaluateLiveSplit(force: Bool, done: @escaping (_ retry: Bool) -> Void) {
+        guard case .connected = state, !busy else { setLiveNote(nil); done(false); return }
+        let config = ConfigStore.shared.config
+        let seq = liveLog.changeSeq
+        let previous = liveNote
+        let runner = VPNRunner.shared
+        liveSplitQueue.async { [weak self] in
+            let record = runner.loadLiveRecord()
+            let session = ServerRoutes.loadSession()
+            let supportCurrent = PrivilegedInstaller.splitTunnelSupportCurrent()
+            let transportLive = runner.liveTransportAvailable()
+            // The session's own profile, which need not be the active one. Without a
+            // record there is no telling which it was, so the notice goes on the
+            // active profile.
+            let profile: Profile?
+            let noteID: String?
+            if let record {
+                profile = config.profiles.first { $0.id == record.profileID }
+                noteID = record.profileID
+            } else {
+                profile = config.profiles.first { $0.id == config.activeProfileID }
+                noteID = profile?.id
+            }
+            let decision = LiveSplit.decide(record: record, sessionMode: session?.mode, profile: profile,
+                                            supportCurrent: supportCurrent, transportLive: transportLive,
+                                            force: force)
+            var note: (profileID: String, text: String)?
+            var retry = false
+            var applied: (ok: Bool, message: String)?
+            var addedDomain = false
+            switch decision {
+            case .none:
+                // Unchanged since the update that succeeded: still true, so it stays.
+                if let previous, LiveSplit.isAppliedText(previous.text), previous.profileID == noteID,
+                   session != nil, profile != nil {
+                    note = previous
+                }
+            case .notice(let text):
+                note = noteID.map { ($0, "⚠ " + text) }
+            case .apply(let payload):
+                addedDomain = LiveSplit.addsDomain(payload, record: record)
+                let result = runner.applyLiveSplit(payload)
+                applied = (result.ok, result.message)
+                retry = !result.ok && LiveSplit.worthRetrying(result.message)
+                note = noteID.map {
+                    ($0, result.ok ? LiveSplit.appliedText(addedDomain: addedDomain)
+                                   : LiveSplit.failedText(result.message))
+                }
+            }
+            let outcome = LiveSplit.outcome(decision, result: applied, addedDomain: addedDomain, retry: retry,
+                                            profileID: noteID,
+                                            hasSession: session != nil, hasProfile: profile != nil,
+                                            localNetwork: LiveSplit.localNetworkNotice(record: record, profile: profile))
+            DispatchQueue.main.async {
+                guard let self else { return done(false) }
+                var connected = false
+                if case .connected = self.state { connected = true }
+                self.setLiveNote(connected ? note : nil)
+                self.liveLog.evaluated(seq: seq, outcome, connected: connected)
+                // An update changes the record and the kernel's routes.
+                self.refreshRoutingInputs()
+                done(retry)
+            }
+        }
+    }
+
+    private func setLiveNote(_ note: (profileID: String, text: String)?) {
+        let changed = note?.profileID != liveNote?.profileID || note?.text != liveNote?.text
+        liveNote = note
+        if changed, settingsWC?.window?.isVisible == true { settingsWC?.profiles.refreshLiveNote() }
+    }
+
+    // MARK: - Routing status inputs
+
+    /// The live-update view the Routing tab's per-entry status uses for `profileID`:
+    /// the same answer get_routing gives, except while a connect runs, when only the
+    /// profile being connected reads as pending (RoutingStatus.connectingView).
+    func routingStatusView(profileID: String) -> MCPLiveStatus.Outcome {
+        let config = ConfigStore.shared.config
+        let profiles = config.profiles
+        let view = MCPRoutingTools.liveView(mcpLiveStatus, profileID: profileID,
+                                            profileName: { id in profiles.first { $0.id == id }?.name })
+        guard busy else { return view }
+        // Busy without a connect target is a disconnect: nothing is being applied.
+        guard let key = connectingKey else { return RoutingStatus.disconnectingView(view) }
+        // The endpoint is connected from the active profile when it holds it, as the
+        // menu's endpoint items do.
+        let target = Self.connectingTarget(key: key, profileID: connectingProfileID, profiles: profiles,
+                                           activeProfileID: config.activeProfileID)
+        return RoutingStatus.connectingView(view, connectingProfileID: target, profileID: profileID)
+    }
+    /// The profile a connect to `key` is being applied in: the one the connect named
+    /// (a reconnect's session profile) while it holds the endpoint, otherwise the
+    /// active profile when it holds it, as the menu's endpoint items connect, then any
+    /// profile holding it.
+    static func connectingTarget(key: String, profileID: String?, profiles: [Profile],
+                                 activeProfileID: String) -> String? {
+        let holding = { (p: Profile) in p.endpoints.contains { $0.key == key } }
+        if let id = profileID, profiles.contains(where: { $0.id == id && holding($0) }) { return id }
+        return (profiles.first { $0.id == activeProfileID && holding($0) } ?? profiles.first(where: holding))?.id
+    }
+
+    /// Reads everything RoutingLiveInputs holds off the main thread, then hands it to
+    /// the Routing tab and the Status window. Does nothing while not connected. Only
+    /// readable state: no new privileged read, and no DNS lookup (through the system
+    /// resolver a lookup of a listed name adds the routes it would be measuring).
+    func refreshRoutingInputs() {
+        guard case .connected = state else { return }
+        if routingInputsReading { routingInputsAgain = true; return }
+        routingInputsReading = true
+        let runner = VPNRunner.shared
+        routingInputsQueue.async { [weak self] in
+            let report = ServerRoutes.loadServerRoutes()
+            let inputs = RoutingLiveInputs(
+                record: runner.loadLiveRecord(),
+                session: ServerRoutes.loadSession(),
+                // A file left by a session that has gone describes nothing current.
+                serverRoutes: report.flatMap { splitSessionIsLive($0.session.vpnpid) ? $0 : nil },
+                ack: RouteOwnerAck.load(),
+                kernel: KernelRoutes.read(),
+                preRoute: PreRouteLog.addressCounts(Self.logTail(runner.logFile)),
+                ownerAlive: RouteOwnerProbe.alive(),
+                view: RouteViewReport.load())
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.routingInputsReading = false
+                // Disconnected while reading: the inputs describe a session that is gone.
+                guard case .connected = self.state else { self.routingInputs = nil; return }
+                self.routingInputs = inputs
+                self.settingsWC?.profiles.refreshLiveNote()
+                if self.statusWC?.window?.isVisible == true { self.statusWC?.refresh() }
+                if self.routingInputsAgain {
+                    self.routingInputsAgain = false
+                    self.refreshRoutingInputs()
+                }
+            }
+        }
+    }
+
+    /// The last 1 MiB of the log: the pre-route lines of a long session are recent,
+    /// and each connect starts a new log file (SessionLog.rotate), so this is this session's.
+    private static func logTail(_ url: URL, cap: UInt64 = 1 << 20) -> String {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return "" }
+        defer { try? h.close() }
+        guard let end = try? h.seekToEnd() else { return "" }
+        try? h.seek(toOffset: end > cap ? end - cap : 0)
+        let data = (try? h.readToEnd()) ?? Data()
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// Start, restart or stop the Local VPN proxy to match the active profile. The
+    /// listener doesn't follow the tunnel: while the VPN is down it fails closed per
+    /// connection instead.
+    func syncProxy() {
+        guard let p = ConfigStore.shared.activeProfile, p.lanAccess.localProxy.enabled else {
+            localProxy.stop()
+            return
+        }
+        let la = p.lanAccess
+        // A snapshot, so the session threads never read the config. A rules edit takes
+        // effect on the next connection, with no restart.
+        localProxy.rules = ProxyRuleSet(la.localProxy)
+        localProxy.start(port: la.localProxy.port)
+    }
+
+    /// The removed "System proxy" option's saved state, if any, put back once
+    /// (SystemProxyRestore). Off the main thread: the administrator prompt blocks its
+    /// caller. Asks only when there is something to restore.
+    private func restoreOldSystemProxy() {
+        guard UserDefaults.standard.object(forKey: SystemProxyRestore.restoreKey) != nil else { return }
+        DispatchQueue.global(qos: .utility).async {
+            let outcome = SystemProxyRestore.run()
+            NSLog("AnywayConnect: old system proxy setting: \(outcome)")
+            guard case .kept(let reason) = outcome else { return }
+            DispatchQueue.main.async { [weak self] in self?.notify(SystemProxyRestore.keptText(reason)) }
+        }
+    }
     /// Remove the MCP socket file before exiting. A SIGTERM skips this; the next launch
     /// finds the stale file refusing connections and replaces it.
     func applicationWillTerminate(_ notification: Notification) {
         mcpServer?.stop()
+        localProxy.stop()
     }
 
     /// A lookup landed. Retitle the row in place instead of swapping in a new menu
@@ -368,10 +706,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// differ when a connect or disconnect completes with the menu open: its refresh()
     /// attaches a new menu while the old one stays on screen, and the lookup that
     /// follows would otherwise only reach the new one.
+    ///
+    /// The row count can change too (one address, or two with split routing): the
+    /// second row is inserted under the first, or removed, in the same menus.
     private func publicIPDidChange() {
-        statusItem.menu?.item(withTag: Self.publicIPTag)?.title = publicIP.title
-        openMenu?.item(withTag: Self.publicIPTag)?.title = publicIP.title
+        var menus: [NSMenu] = []
+        for m in [statusItem.menu, openMenu].compactMap({ $0 }) where !menus.contains(where: { $0 === m }) {
+            menus.append(m)
+        }
+        for m in menus { Self.retitlePublicIPRows(in: m, publicIP.menuRows, image: Self.publicIPImage) }
         if dockFallbackEngaged { installFallbackMainMenu() }
+    }
+
+    /// The globe for the first public IP row (direct, or the only one), a shield for the
+    /// VPN's second one with split routing.
+    static func publicIPImage(_ index: Int) -> NSImage? {
+        (index == 0 ? symbol("globe") : symbol("lock.shield")) ?? blankMark
+    }
+
+    /// Puts `rows` into the public IP rows of `menu` (tagged publicIPTag, +1), in
+    /// place: retitles the rows there, inserts a missing second one under the first
+    /// and removes one no longer wanted. A menu without the rows is left alone.
+    static func retitlePublicIPRows(in menu: NSMenu, _ rows: [(title: String, toolTip: String?)],
+                                    image: (Int) -> NSImage?) {
+        guard let first = menu.item(withTag: publicIPTag) else { return }
+        for (i, r) in rows.enumerated() {
+            let item: NSMenuItem
+            if let existing = menu.item(withTag: publicIPTag + i) {
+                item = existing
+            } else {
+                item = NSMenuItem(title: r.title, action: nil, keyEquivalent: "")
+                item.isEnabled = false
+                item.image = image(i)
+                item.tag = publicIPTag + i
+                if item.image != nil, item.responds(to: setPreferredImageVisibility) {
+                    item.setValue(NSNumber(value: 1), forKey: "preferredImageVisibility")
+                }
+                menu.insertItem(item, at: menu.index(of: first) + i)
+            }
+            item.title = r.title
+            item.toolTip = r.toolTip
+        }
+        var extra = rows.count
+        while let item = menu.item(withTag: publicIPTag + extra) {
+            menu.removeItem(item)
+            extra += 1
+        }
     }
 
     /// Flip the menu-bar name preference from the menu itself.
@@ -618,7 +998,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func updateButton() {
-        guard let button = statusItem.button else { return }
+        guard let button = statusItem?.button else { return }
         let icon = iconImage()
         // A nil icon means an empty button, and with no title that is a zero-width item
         // — the app running with nothing to click. Complain once rather than on every
@@ -654,6 +1034,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if case .disconnected = newState { disconnected = true } else { disconnected = false }
         supportRefresh?.poll(disconnected: disconnected, busy: busy)
         if case let .connected(key, _) = newState { lastEndpointKey = key; reconnectAttempts = 0 }
+        if case .connected = newState { sessionProfileID = VPNRunner.shared.loadLiveRecord()?.profileID }
+        else { sessionProfileID = nil }
+        if case .connected = newState { splitSession = ServerRoutes.loadSession() } else { splitSession = nil }
+        // Once per completed connect, so an edit saved while connecting is not lost.
+        // Every path that clears busy calls refresh() right after.
+        let ready: Bool
+        if case .connected = newState, !busy { ready = true } else { ready = false }
+        // A session whose wrapper keeps a route owner running, but none is: one forced
+        // resend makes the wrapper start it again, and it re-adopts its routes.
+        var ownerLost = false
+        if splitSession != nil, VPNRunner.shared.loadLiveRecord()?.routeOwner == true {
+            ownerLost = !RouteOwnerProbe.alive()
+        }
+        liveSplit.refreshed(ready: ready, disconnected: disconnected, ownerLost: ownerLost)
+        if disconnected { setLiveNote(nil); liveLog.disconnected(); routingInputs = nil }
+        // The route owner being down outranks domain routing: none of the list is applied.
+        if let s = splitSession, s.routeOwner == false || s.dnsroute == .failed, dnsrouteNotifiedPID != s.vpnpid {
+            dnsrouteNotifiedPID = s.vpnpid
+            notify(s.routeOwner == false ? Self.routeOwnerDownText : "Domain routing isn't running — see Status")
+        }
+        if settingsWC?.window?.isVisible == true { settingsWC?.profiles.refreshSessionControls() }
+        // Only for a window that shows them: a netstat and a few file reads per poll.
+        if ready, settingsWC?.window?.isVisible == true || statusWC?.window?.isVisible == true {
+            refreshRoutingInputs()
+        }
         updateButton(); rebuildMenu()
     }
 
@@ -696,11 +1101,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if case .connected = state { switchTo(key) } else { startConnect(key) }
     }
 
-    func switchTo(_ key: String) {
+    /// Switches to `key`, or with `reconnecting` reconnects to it: the same full
+    /// disconnect, then a connect with `profile` (the active one when nil).
+    func switchTo(_ key: String, profile: Profile? = nil, reconnecting: Bool = false) {
         if busy { return }
         // Set before the disconnect half, so the menu marks the destination for the
         // whole switch rather than only once the connect phase starts.
         connectingKey = key
+        connectingProfileID = profile?.id
         busy = true; updateButton(); rebuildMenu()
         // No lookup between the halves: the connect below starts at once and would
         // discard it. One happens when the connect completes.
@@ -709,14 +1117,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // guarded on the disconnect bound. `startConnect(key)` below re-arms on the
         // connect bound for the second half.
         startBusyWatchdog(.disconnect)
-        notify("Switching to \(labelFor(key))…")
-        VPNRunner.shared.disconnect { [weak self] in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                self?.stopBusyWatchdog()
-                self?.busy = false
-                self?.startConnect(key)
-            }
+        notify("\(reconnecting ? "Reconnecting to" : "Switching to") \(label(key, in: profile))…")
+        Reconnect.disconnectThenConnect(runner: runner, settle: 1.5, after: { delay, block in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: block)
+        }) { [weak self] in
+            self?.stopBusyWatchdog()
+            self?.busy = false
+            self?.startConnect(key, profile: profile)
         }
+    }
+
+    /// What Reconnect would do now: the session's endpoint, in the session's profile.
+    func reconnectPlan() -> Reconnect.Plan {
+        // Refused on the state alone first, so a refusal never reads the config.
+        guard case .connected = state, !busy else {
+            return Reconnect.plan(state: state, busy: busy, recordProfileID: nil, profiles: [], activeProfileID: "")
+        }
+        let cfg = ConfigStore.shared.config
+        return Reconnect.plan(state: state, busy: busy, recordProfileID: sessionProfileID,
+                              profiles: cfg.profiles, activeProfileID: cfg.activeProfileID)
+    }
+
+    @objc func reconnectMenu() { requestReconnect() }
+
+    /// Reconnect: Disconnect, then Connect to the session's own endpoint and profile,
+    /// even if another profile was made active meanwhile. Refused while busy, silently,
+    /// as a connect is. Shared by the menu and the Status window.
+    @discardableResult
+    func requestReconnect() -> Reconnect.Plan {
+        let plan = reconnectPlan()
+        switch plan {
+        case let .reconnect(key, profileID):
+            guard let profile = ConfigStore.shared.config.profiles.first(where: { $0.id == profileID }) else {
+                return .refused(.endpointGone)
+            }
+            userInitiatedDisconnect = false
+            switchTo(key, profile: profile, reconnecting: true)
+        case .refused(.endpointGone):
+            notify(Reconnect.endpointGoneText)
+        case .refused:
+            break
+        }
+        return plan
+    }
+
+    /// The endpoint's label in `profile`, or in the active profile when nil.
+    private func label(_ key: String, in profile: Profile?) -> String {
+        profile?.endpoints.first { $0.key == key }?.label ?? labelFor(key)
     }
 
     /// Escape hatch for a connect that isn't finishing. CONNECT ONLY.
@@ -741,6 +1188,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             stopBusyWatchdog()
             busy = false
             connectingKey = nil
+            connectingProfileID = nil
             refresh()
         }
     }
@@ -805,7 +1253,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.stopBusyWatchdog()
             self.busy = false
             self.connectingKey = nil
-            self.notify("\(kind.noun.capitalized) gave up — see Logs")
+            self.connectingProfileID = nil
+            self.notify("\(kind.noun.capitalized) gave up — see Status")
             self.refresh()
         }
     }
@@ -815,20 +1264,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         busyWatchdog = nil
     }
 
-    func startConnect(_ key: String) {
+    /// Connects to `key` in `profile`; the active profile when nil.
+    func startConnect(_ key: String, profile: Profile? = nil) {
         if busy { return }
-        guard let profile = ConfigStore.shared.activeProfile else { notify("No active profile"); return }
+        guard let profile = profile ?? ConfigStore.shared.activeProfile else { notify("No active profile"); return }
         connectingKey = key
+        connectingProfileID = profile.id
         busy = true; updateButton(); rebuildMenu()
         publicIP.networkChanging()
         startBusyWatchdog(.connect)
-        notify("Connecting to \(labelFor(key))… complete SSO in the browser.")
-        VPNRunner.shared.connect(profile: profile, endpointKey: key, force: true) { [weak self] result in
+        let name = label(key, in: profile)
+        notify("Connecting to \(name)… complete SSO in the browser.")
+        runner.connect(profile: profile, endpointKey: key, force: true) { [weak self] result in
             guard let self = self else { return }
             self.stopBusyWatchdog()
             self.busy = false
             self.connectingKey = nil
-            self.notify(result.ok ? "Connected: \(self.labelFor(key))"
+            self.connectingProfileID = nil
+            self.notify(result.ok ? "Connected: \(name)"
                                   : "Connect failed: \(result.message)")
             self.refresh()
             // After refresh(), so the lookup starts from the state just observed. Also
@@ -882,6 +1335,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Nothing is being connected to, so no endpoint should show as in progress
         // while this runs — `busy` alone would otherwise be ambiguous.
         connectingKey = nil
+        connectingProfileID = nil
         busy = true; updateButton(); rebuildMenu()
         // A disconnect had no watchdog at all, which was survivable only because the
         // "Stop" item used to appear on `busy` either way round. It no longer does —
@@ -890,7 +1344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // recovers short of quitting the app.
         startBusyWatchdog(.disconnect)
         publicIP.networkChanging()
-        VPNRunner.shared.disconnect { [weak self] in
+        runner.disconnect { [weak self] in
             self?.stopBusyWatchdog()
             self?.busy = false; self?.notify("Disconnected"); self?.refresh()
             self?.publicIP.networkChanged()
@@ -918,6 +1372,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsWC?.reloadFromConfig()
         settingsWC?.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
+        refreshRoutingInputs()
+    }
+
+    /// The menu's "Status…": the connection, its routes and the log.
+    @objc func openStatus() {
+        openStatus(tab: nil)
+    }
+
+    /// Opens the Status window on `tab` ("Overview", "Routes", "Server Routes" or "Logs"); nil
+    /// keeps the tab last shown.
+    func openStatus(tab: String?) {
+        if statusWC == nil { statusWC = StatusWindowController() }
+        if let tab { statusWC?.show(tab: tab) }
+        statusWC?.showWindow(nil)
+        statusWC?.refresh()
+        NSApp.activate(ignoringOtherApps: true)
+        refreshRoutingInputs()
     }
 
     /// The standard About panel rather than a window of our own.
@@ -983,6 +1454,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Menu
 
     func rebuildMenu() {
+        // No status item yet (the window-keys harness drives switchTo without one):
+        // nothing to rebuild, and buildMenu would read the config.
+        guard statusItem != nil else { return }
         statusItem.menu = buildMenu()
         // The Dock fallback shows this same menu, so it has to be rebuilt alongside —
         // otherwise it would freeze at whatever the state was when the fallback engaged.
@@ -1023,12 +1497,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The leading spaces these two used to carry are gone as well — the image column
         // already sets the left edge, and hand-made indents fought it.
         if let p = profile { addDisabled(menu, "Profile: \(p.name)", sym("folder")) }
-        if case let .connected(_, host) = state { addDisabled(menu, host, sym("network")) }
+        if case let .connected(_, host) = state {
+            addDisabled(menu, Self.gatewayTitle(host), sym(Self.gatewaySymbol))
+        }
+        // Split-tunnel rows. Each appears only for a state an existing config can't
+        // be in by itself (Include mode, the proxy switched on) or for a failure, so
+        // with Exclude mode and the proxy off the menu is exactly what it was.
+        let proxyEnabled = profile?.lanAccess.localProxy.enabled ?? false
+        if case .connected = state, let s = splitSession {
+            if s.mode == .include {
+                addDisabled(menu, "Split tunnel: Include", sym("arrow.triangle.branch"))
+            }
+            if s.routeOwner == false {
+                addDisabled(menu, Self.routeOwnerDownText, sym("exclamationmark.triangle"))
+            } else if s.dnsroute == .failed {
+                addDisabled(menu, "Domain routing isn't running — see Status", sym("exclamationmark.triangle"))
+            }
+        }
+        if proxyEnabled {
+            switch localProxy.status {
+            case .listening(let port):
+                addDisabled(menu, localProxy.isVPNUp ? "Local proxy: 127.0.0.1:\(port)" : "Local proxy: VPN down",
+                            sym("arrow.left.arrow.right.circle"))
+            case .portInUse(let port):
+                addDisabled(menu, "Local proxy: port \(port) in use", sym("arrow.left.arrow.right.circle"))
+            case .off:
+                break
+            }
+        }
         // Building the menu only reads the last result. Lookups are started by
         // menuWillOpen(_:), doRefresh() and connect/disconnect completing, never from here,
         // because this runs on every 8s status poll.
         if publicIP.isShown {
-            addDisabled(menu, publicIP.title, sym("globe")).tag = Self.publicIPTag
+            for (i, r) in publicIP.menuRows.enumerated() {
+                let row = addDisabled(menu, r.title, Self.publicIPImage(i))
+                row.tag = Self.publicIPTag + i
+                row.toolTip = r.toolTip
+            }
         }
         // Set on every menu this builds, the Dock fallback's included, so a stale
         // address is looked up again whichever route the menu was opened from.
@@ -1066,6 +1571,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !hasEndpoints {
             addDisabled(menu, profile == nil ? "No profiles configured" : "No endpoints in this profile",
                         sym("exclamationmark.triangle"))
+            menu.addItem(item("Status…", #selector(openStatus as () -> Void), Self.statusKey, sym("waveform.path.ecg")))
             menu.addItem(item("Set up in Settings…", #selector(openSettings), ",", sym("gearshape")))
             menu.addItem(.separator())
             menu.addItem(item("Refresh status", #selector(doRefresh), "r", sym("arrow.clockwise")))
@@ -1076,13 +1582,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if case .connected = state {
-            let disc = item("Disconnect", #selector(disconnectMenu), "d", sym("bolt.slash"))
-            // `disconnectMenu()` returns immediately on `busy`, so mid-operation this
-            // row was live-looking and inert: clicking it did nothing, silently. And
-            // `state` is still `.connected` throughout a teardown, so this is exactly
-            // the row the user reaches for when a disconnect is taking its time.
-            disc.isEnabled = !busy
-            menu.addItem(disc)
+            for i in Self.connectionItems(busy: busy, reconnect: reconnectPlan(), target: self) { menu.addItem(i) }
             menu.addItem(.separator())
             addDisabled(menu, "Switch endpoint", sym("arrow.left.arrow.right"))
         } else {
@@ -1165,6 +1665,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         menu.addItem(nameItem)
         menu.addItem(item("Refresh status", #selector(doRefresh), "r", sym("arrow.clockwise")))
+        menu.addItem(item("Status…", #selector(openStatus as () -> Void), Self.statusKey, sym("waveform.path.ecg")))
         // Set explicitly, though macOS 26 would supply a gear here regardless. Better ours
         // than one that appears by magic in exactly one row.
         menu.addItem(item("Settings…", #selector(openSettings), ",", sym("gearshape")))
@@ -1178,6 +1679,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // the same 15x14 glyph as each other, so swapping between them changes nothing.
         menu.addItem(item("Quit AnywayConnect", #selector(quitApp), "q", sym("xmark.rectangle")))
         return Self.showingImages(menu)
+    }
+
+    /// The rows that act on a connected session: Disconnect (⌘D) and, under it,
+    /// Reconnect (⇧⌘D). Static so the window-keys harness checks them without the
+    /// live config.
+    static func connectionItems(busy: Bool, reconnect: Reconnect.Plan, target: AnyObject?) -> [NSMenuItem] {
+        let disc = menuItem("Disconnect", #selector(AppDelegate.disconnectMenu), "d", symbol("bolt.slash"), target)
+        // `disconnectMenu()` returns immediately on `busy`, so mid-operation this
+        // row was live-looking and inert: clicking it did nothing, silently. And
+        // `state` is still `.connected` throughout a teardown, so this is exactly
+        // the row the user reaches for when a disconnect is taking its time.
+        disc.isEnabled = !busy
+        let rec = menuItem("Reconnect", #selector(AppDelegate.reconnectMenu), Self.reconnectKey,
+                           symbol("arrow.triangle.2.circlepath"), target)
+        rec.keyEquivalentModifierMask = reconnectModifiers
+        // Enabled exactly when requestReconnect() would go ahead: not while busy, and
+        // not when the session's endpoint is in no profile any more (said in the tooltip).
+        if case .reconnect = reconnect { rec.isEnabled = true } else { rec.isEnabled = false }
+        if case .refused(.endpointGone) = reconnect { rec.toolTip = Reconnect.endpointGoneText }
+        return [disc, rec]
     }
 
     /// Ask AppKit to actually draw the images this menu has been given.
@@ -1257,7 +1778,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ///
     /// macOS 26 supplies a gear for "Settings…" unasked, and it was that lone image
     /// indenting one section and nothing else that made the padding look arbitrary.
-    private func sym(_ name: String) -> NSImage? {
+    private func sym(_ name: String) -> NSImage? { Self.symbol(name) }
+    static func symbol(_ name: String) -> NSImage? {
         NSImage(systemSymbolName: name, accessibilityDescription: nil)
     }
 
@@ -1281,7 +1803,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ///
     /// `showingImages(_:)` will tell this one to be visible along with the rest. That is
     /// harmless — there is nothing in it to see.
-    private static let blankMark: NSImage = {
+    static let blankMark: NSImage = {
         let img = NSImage(size: NSSize(width: 16, height: 16))
         // Gives it a real, fully transparent representation; an NSImage with no
         // representation at all is not reliably treated as an image to make room for.
@@ -1324,9 +1846,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     private func item(_ title: String, _ action: Selector, _ key: String,
                       _ image: NSImage?) -> NSMenuItem {
+        Self.menuItem(title, action, key, image, self)
+    }
+    private static func menuItem(_ title: String, _ action: Selector, _ key: String,
+                                 _ image: NSImage?, _ target: AnyObject?) -> NSMenuItem {
         let i = NSMenuItem(title: title, action: action, keyEquivalent: key)
-        i.target = self
-        i.image = image ?? Self.blankMark
+        i.target = target
+        i.image = image ?? blankMark
         return i
     }
 

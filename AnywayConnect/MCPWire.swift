@@ -100,6 +100,11 @@ enum MCPPaths {
     static func approvalStorePath(appIdentifier: String, home: String) -> String {
         socketDirectory(appIdentifier: appIdentifier, home: home) + "/approved-hosts.json"
     }
+    /// `<socket directory>/mcp-permissions.json`: each AI assistant host's access level
+    /// (format version 2); approved-hosts.json is kept beside it as the downgrade mirror.
+    static func permissionStorePath(appIdentifier: String, home: String) -> String {
+        socketDirectory(appIdentifier: appIdentifier, home: home) + "/mcp-permissions.json"
+    }
 
     /// mkdir 0700 down to the leaf (two parents and the leaf), then check the leaf
     /// through a descriptor: a real directory, ours, with no group or other access
@@ -409,7 +414,7 @@ enum MCPSocket {
 
 // ── Requests ─────────────────────────────────────────────────────────────────
 
-/// The seven tools, which are also the seven wire operations.
+/// The tools, which are also the wire operations.
 enum MCPOp: String, CaseIterable {
     case getStatus = "get_status"
     case listEndpoints = "list_endpoints"
@@ -418,6 +423,85 @@ enum MCPOp: String, CaseIterable {
     case disconnect = "disconnect"
     case refreshPublicIP = "refresh_public_ip"
     case getLogs = "get_logs"
+    case getRouting = "get_routing"
+    case addRoutingEntries = "add_routing_entries"
+    case removeRoutingEntries = "remove_routing_entries"
+    case setRoutingMode = "set_routing_mode"
+    case setLocalVPNProxy = "set_local_vpn_proxy"
+    case getProxyRules = "get_proxy_rules"
+    case addProxyRules = "add_proxy_rules"
+    case removeProxyRules = "remove_proxy_rules"
+    case moveProxyRule = "move_proxy_rule"
+    case setProxyDefaultAction = "set_proxy_default_action"
+
+    /// The permission category a client's access level is checked against. Exhaustive
+    /// on purpose: a new tool does not compile until it has one.
+    var category: MCPToolCategory {
+        switch self {
+        case .getStatus, .listEndpoints, .getRouting, .getLogs, .getProxyRules:
+            return .read
+        case .switchProfile, .addRoutingEntries, .removeRoutingEntries, .setRoutingMode,
+             .setLocalVPNProxy, .refreshPublicIP, .addProxyRules, .removeProxyRules,
+             .moveProxyRule, .setProxyDefaultAction:
+            return .settings
+        case .connect, .disconnect:
+            return .control
+        }
+    }
+
+    /// The tool's human title, as tools/list shows it and the prompts name it.
+    var title: String {
+        switch self {
+        case .getStatus:            return "Get VPN status"
+        case .listEndpoints:        return "List VPN endpoints"
+        case .switchProfile:        return "Switch the active profile"
+        case .connect:              return "Connect to a VPN endpoint"
+        case .disconnect:           return "Disconnect the VPN"
+        case .refreshPublicIP:      return "Refresh the public IP"
+        case .getLogs:              return "Get recent log lines"
+        case .getRouting:           return "Get split-tunnel routing"
+        case .addRoutingEntries:    return "Add split-tunnel entries"
+        case .removeRoutingEntries: return "Remove split-tunnel entries"
+        case .setRoutingMode:       return "Set the split-tunnel mode"
+        case .setLocalVPNProxy:     return "Turn the Local VPN proxy on or off"
+        case .getProxyRules:        return "Get the Local VPN proxy rules"
+        case .addProxyRules:        return "Add Local VPN proxy rules"
+        case .removeProxyRules:     return "Remove Local VPN proxy rules"
+        case .moveProxyRule:        return "Move a Local VPN proxy rule"
+        case .setProxyDefaultAction: return "Set the Local VPN proxy's default action"
+        }
+    }
+}
+/// What a tool may do, for permission levels: read state, change saved settings, or
+/// control the tunnel. tools/list carries it in each tool's _meta (kMCPMetaCategoryKey).
+enum MCPToolCategory: String, CaseIterable {
+    case read, settings, control
+
+    var displayName: String {
+        switch self {
+        case .read:     return "Read"
+        case .settings: return "Change settings"
+        case .control:  return "Control"
+        }
+    }
+
+    /// The lowest access level that includes this category.
+    var neededLevelName: String {
+        switch self {
+        case .read:     return "Read only"
+        case .settings: return "Read and change settings"
+        case .control:  return "Full control"
+        }
+    }
+}
+/// The tools/list _meta key holding a tool's MCPToolCategory raw value.
+let kMCPMetaCategoryKey = "me.kairyu.anywayconnect/category"
+
+/// One rule of add_proxy_rules as it arrived: `action` is "proxy" or "direct". Plain
+/// strings, because the helper compiles this file without ProxyRules.swift.
+struct MCPProxyRuleArg: Equatable {
+    let pattern: String
+    let action: String
 }
 
 /// A validated call: the op with its arguments already typed and range-checked.
@@ -428,7 +512,25 @@ enum MCPCall: Equatable {
     case connect(endpoint: String)
     case disconnect
     case refreshPublicIP
-    case getLogs(lines: Int)
+    /// `source` is "connection" (openconnect.log) or "helper" (the privileged helper's
+    /// log); "helper_previous" is the deprecated name for helper's session 1. `session`
+    /// is "current", "1", "2" (the sessions before, the .1 and .2 files) or a start time
+    /// in ISO 8601; always "current" with helper_previous.
+    case getLogs(lines: Int, source: String, session: String = "current")
+    /// `profile` nil means the active profile; `mode` is "exclude" or "include", nil
+    /// meaning the profile's current mode.
+    case getRouting(profile: String?, serverRoutes: Bool, sessionRoutes: Bool = false)
+    case addRoutingEntries(profile: String?, mode: String?, entries: [String])
+    case removeRoutingEntries(profile: String?, mode: String?, entries: [String])
+    case setRoutingMode(profile: String?, mode: String)
+    case setLocalVPNProxy(profile: String?, enabled: Bool)
+    case getProxyRules(profile: String?)
+    case addProxyRules(profile: String?, rules: [MCPProxyRuleArg])
+    case removeProxyRules(profile: String?, patterns: [String])
+    /// `to` is the 0-based index in the final list.
+    case moveProxyRule(profile: String?, pattern: String, to: Int)
+    /// `action` is "proxy" or "direct".
+    case setProxyDefaultAction(profile: String?, action: String)
 
     var op: MCPOp {
         switch self {
@@ -439,6 +541,16 @@ enum MCPCall: Equatable {
         case .disconnect:      return .disconnect
         case .refreshPublicIP: return .refreshPublicIP
         case .getLogs:         return .getLogs
+        case .getRouting:      return .getRouting
+        case .addRoutingEntries:    return .addRoutingEntries
+        case .removeRoutingEntries: return .removeRoutingEntries
+        case .setRoutingMode:  return .setRoutingMode
+        case .setLocalVPNProxy: return .setLocalVPNProxy
+        case .getProxyRules:   return .getProxyRules
+        case .addProxyRules:   return .addProxyRules
+        case .removeProxyRules: return .removeProxyRules
+        case .moveProxyRule:   return .moveProxyRule
+        case .setProxyDefaultAction: return .setProxyDefaultAction
         }
     }
 
@@ -447,7 +559,47 @@ enum MCPCall: Equatable {
         switch self {
         case .connect(let e):  return ["endpoint": e]
         case .switchProfile(let p): return ["profile": p]
-        case .getLogs(let n):  return ["lines": n]
+        case .getLogs(let n, let src, let session):
+            var a: [String: Any] = ["lines": n, "source": src]
+            if session != "current" { a["session"] = session }
+            return a
+        case .getRouting(let p, let full, let sessionFull):
+            var a: [String: Any] = ["include_server_routes": full, "include_session_routes": sessionFull]
+            if let p { a["profile"] = p }
+            return a
+        case .addRoutingEntries(let p, let m, let e), .removeRoutingEntries(let p, let m, let e):
+            var a: [String: Any] = ["entries": e]
+            if let p { a["profile"] = p }
+            if let m { a["mode"] = m }
+            return a
+        case .setRoutingMode(let p, let m):
+            var a: [String: Any] = ["mode": m]
+            if let p { a["profile"] = p }
+            return a
+        case .setLocalVPNProxy(let p, let on):
+            var a: [String: Any] = ["enabled": on]
+            if let p { a["profile"] = p }
+            return a
+        case .getProxyRules(let p):
+            var a: [String: Any] = [:]
+            if let p { a["profile"] = p }
+            return a
+        case .addProxyRules(let p, let rules):
+            var a: [String: Any] = ["rules": rules.map { ["pattern": $0.pattern, "action": $0.action] }]
+            if let p { a["profile"] = p }
+            return a
+        case .removeProxyRules(let p, let patterns):
+            var a: [String: Any] = ["patterns": patterns]
+            if let p { a["profile"] = p }
+            return a
+        case .moveProxyRule(let p, let pattern, let to):
+            var a: [String: Any] = ["pattern": pattern, "to": to]
+            if let p { a["profile"] = p }
+            return a
+        case .setProxyDefaultAction(let p, let action):
+            var a: [String: Any] = ["action": action]
+            if let p { a["profile"] = p }
+            return a
         default:               return [:]
         }
     }
@@ -464,6 +616,32 @@ enum MCPArgs {
     static let endpointMaxBytes = 800
     static let linesRange = 1...500
     static let linesDefault = 50
+    /// get_logs' `source`, the default first. helper_previous is deprecated: the same
+    /// as helper with session 1, kept so older callers still work.
+    static let logSources = ["connection", "helper", "helper_previous"]
+    /// get_logs' `session` by number; a start time in ISO 8601 is the other form.
+    static let logSessions = ["current", "1", "2"]
+    static let sessionMaxCharacters = 40
+    /// Routing entries per call, and per entry: a domain is at most 253 characters,
+    /// and "*." makes 255. 20 entries of 300 bytes, each doubled by JSON escaping,
+    /// stay well inside kMCPMaxRequestBytes.
+    static let entriesRange = 1...20
+    static let entryMaxCharacters = 255
+    static let entryMaxBytes = 300
+    static let modes = ["exclude", "include"]
+    /// A proxy rule's action and the Default, as ProxyAction's raw values.
+    static let proxyActions = ["proxy", "direct"]
+    /// move_proxy_rule's `to`: SplitTunnelRules.maxEntriesPerList - 1 (ProxyRules.maxRules
+    /// - 1), spelled out because neither is compiled into the helper.
+    static let proxyRulePositionRange = 0...511
+
+    private static let isoTime: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    /// A time such as 2026-12-29T02:42:10Z or 2026-12-29T02:42:10+09:00.
+    static func isISOTime(_ s: String) -> Bool { isoTime.date(from: s) != nil }
 
     /// Exact keys, exact types. Unknown keys are rejected, never ignored.
     static func validate(op: MCPOp, args: [String: Any]) -> Result<MCPCall, MCPArgError> {
@@ -471,7 +649,16 @@ enum MCPArgs {
         switch op {
         case .connect: allowed = ["endpoint"]
         case .switchProfile: allowed = ["profile"]
-        case .getLogs: allowed = ["lines"]
+        case .getLogs: allowed = ["lines", "source", "session"]
+        case .getRouting: allowed = ["profile", "include_server_routes", "include_session_routes"]
+        case .addRoutingEntries, .removeRoutingEntries: allowed = ["profile", "mode", "entries"]
+        case .setRoutingMode: allowed = ["profile", "mode"]
+        case .setLocalVPNProxy: allowed = ["profile", "enabled"]
+        case .getProxyRules: allowed = ["profile"]
+        case .addProxyRules: allowed = ["profile", "rules"]
+        case .removeProxyRules: allowed = ["profile", "patterns"]
+        case .moveProxyRule: allowed = ["profile", "pattern", "to"]
+        case .setProxyDefaultAction: allowed = ["profile", "action"]
         default:       allowed = []
         }
         if let extra = args.keys.sorted().first(where: { !allowed.contains($0) }) {
@@ -487,7 +674,34 @@ enum MCPArgs {
         case .switchProfile:
             return selector("profile", args).map { .switchProfile(profile: $0) }
         case .getLogs:
-            guard let raw = args["lines"] else { return .success(.getLogs(lines: linesDefault)) }
+            var source = logSources[0]
+            if let raw = args["source"] {
+                guard let s = raw as? String, logSources.contains(s) else {
+                    return .failure(MCPArgError(field: "source", message: "source must be connection, helper or helper_previous"))
+                }
+                source = s
+            }
+            var session = logSessions[0]
+            if let raw = args["session"] {
+                let sessionError = MCPArgError(field: "session",
+                    message: "session must be current, 1, 2 or a session's start time in ISO 8601")
+                if let n = jsonInt(raw) {
+                    guard (0...2).contains(n) else { return .failure(sessionError) }
+                    session = logSessions[n]
+                } else if let s = raw as? String, s.count <= sessionMaxCharacters,
+                          logSessions.contains(s) || Self.isISOTime(s) {
+                    session = s
+                } else {
+                    return .failure(sessionError)
+                }
+                if source == "helper_previous", session != "current" {
+                    return .failure(MCPArgError(field: "session",
+                        message: "session can't be used with source helper_previous; use source helper"))
+                }
+            }
+            guard let raw = args["lines"] else {
+                return .success(.getLogs(lines: linesDefault, source: source, session: session))
+            }
             guard let n = jsonInt(raw) else {
                 return .failure(MCPArgError(field: "lines", message: "lines must be an integer"))
             }
@@ -495,8 +709,178 @@ enum MCPArgs {
                 return .failure(MCPArgError(field: "lines",
                     message: "lines must be between \(linesRange.lowerBound) and \(linesRange.upperBound)"))
             }
-            return .success(.getLogs(lines: n))
+            return .success(.getLogs(lines: n, source: source, session: session))
+        case .getRouting:
+            return optionalSelector("profile", args).flatMap { p in
+                flag("include_server_routes", args, default: false).flatMap { full in
+                    flag("include_session_routes", args, default: false).map {
+                        .getRouting(profile: p, serverRoutes: full, sessionRoutes: $0)
+                    }
+                }
+            }
+        case .addRoutingEntries, .removeRoutingEntries:
+            return optionalSelector("profile", args).flatMap { p in
+                mode(args, required: false).flatMap { m in
+                    entries(args).map { e in
+                        op == .addRoutingEntries ? .addRoutingEntries(profile: p, mode: m, entries: e)
+                                                 : .removeRoutingEntries(profile: p, mode: m, entries: e)
+                    }
+                }
+            }
+        case .setRoutingMode:
+            return optionalSelector("profile", args).flatMap { p in
+                mode(args, required: true).map { .setRoutingMode(profile: p, mode: $0 ?? "") }
+            }
+        case .setLocalVPNProxy:
+            return optionalSelector("profile", args).flatMap { p in
+                guard args["enabled"] != nil else {
+                    return .failure(MCPArgError(field: "enabled", message: "enabled is required"))
+                }
+                return flag("enabled", args, default: false).map { .setLocalVPNProxy(profile: p, enabled: $0) }
+            }
+        case .getProxyRules:
+            return optionalSelector("profile", args).map { .getProxyRules(profile: $0) }
+        case .addProxyRules:
+            return optionalSelector("profile", args).flatMap { p in
+                proxyRules(args).map { .addProxyRules(profile: p, rules: $0) }
+            }
+        case .removeProxyRules:
+            return optionalSelector("profile", args).flatMap { p in
+                stringList("patterns", noun: "a pattern", args).map { .removeProxyRules(profile: p, patterns: $0) }
+            }
+        case .moveProxyRule:
+            return optionalSelector("profile", args).flatMap { p in
+                guard let raw = args["pattern"] else {
+                    return .failure(MCPArgError(field: "pattern", message: "pattern is required"))
+                }
+                return entryString(raw, field: "pattern", noun: "a pattern",
+                                   typeMessage: "pattern must be a string").flatMap { pattern in
+                    guard let rawTo = args["to"] else {
+                        return .failure(MCPArgError(field: "to", message: "to is required"))
+                    }
+                    guard let to = jsonInt(rawTo), proxyRulePositionRange.contains(to) else {
+                        return .failure(MCPArgError(field: "to", message: "to must be an integer from "
+                            + "\(proxyRulePositionRange.lowerBound) to \(proxyRulePositionRange.upperBound)"))
+                    }
+                    return .success(.moveProxyRule(profile: p, pattern: pattern, to: to))
+                }
+            }
+        case .setProxyDefaultAction:
+            return optionalSelector("profile", args).flatMap { p in
+                guard let raw = args["action"] else {
+                    return .failure(MCPArgError(field: "action", message: "action is required"))
+                }
+                return proxyAction(raw).map { .setProxyDefaultAction(profile: p, action: $0) }
+            }
         }
+    }
+
+    private static func proxyAction(_ raw: Any) -> Result<String, MCPArgError> {
+        guard let a = raw as? String, proxyActions.contains(a) else {
+            return .failure(MCPArgError(field: "action", message: "action must be \"proxy\" or \"direct\""))
+        }
+        return .success(a)
+    }
+
+    /// add_proxy_rules' `rules`: 1...20 objects with exactly `pattern` and `action`.
+    private static func proxyRules(_ args: [String: Any]) -> Result<[MCPProxyRuleArg], MCPArgError> {
+        let shape = "rules must be an array of objects with pattern and action"
+        guard let raw = args["rules"] else {
+            return .failure(MCPArgError(field: "rules", message: "rules is required"))
+        }
+        guard let list = raw as? [Any] else { return .failure(MCPArgError(field: "rules", message: shape)) }
+        guard entriesRange.contains(list.count) else {
+            return .failure(MCPArgError(field: "rules",
+                message: "rules must hold \(entriesRange.lowerBound) to \(entriesRange.upperBound) items"))
+        }
+        var out: [MCPProxyRuleArg] = []
+        for v in list {
+            guard let o = v as? [String: Any] else { return .failure(MCPArgError(field: "rules", message: shape)) }
+            guard Set(o.keys) == ["pattern", "action"] else {
+                return .failure(MCPArgError(field: "rules", message: "each rule needs exactly pattern and action"))
+            }
+            let rule = entryString(o["pattern"] as Any, field: "rules", noun: "a pattern",
+                                   typeMessage: "a rule's pattern must be a string").flatMap { pattern in
+                proxyAction(o["action"] as Any).map { MCPProxyRuleArg(pattern: pattern, action: $0) }
+            }
+            switch rule {
+            case .success(let r): out.append(r)
+            case .failure(let e): return .failure(e)
+            }
+        }
+        return .success(out)
+    }
+
+    private static func optionalSelector(_ field: String, _ args: [String: Any]) -> Result<String?, MCPArgError> {
+        guard args[field] != nil else { return .success(nil) }
+        return selector(field, args).map { Optional($0) }
+    }
+
+    /// A JSON boolean, never a number standing in for one.
+    private static func flag(_ field: String, _ args: [String: Any], default d: Bool) -> Result<Bool, MCPArgError> {
+        guard let raw = args[field] else { return .success(d) }
+        guard let n = raw as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else {
+            return .failure(MCPArgError(field: field, message: "\(field) must be true or false"))
+        }
+        return .success(n.boolValue)
+    }
+
+    private static func mode(_ args: [String: Any], required: Bool) -> Result<String?, MCPArgError> {
+        guard let raw = args["mode"] else {
+            return required ? .failure(MCPArgError(field: "mode", message: "mode is required")) : .success(nil)
+        }
+        guard let m = raw as? String, modes.contains(m) else {
+            return .failure(MCPArgError(field: "mode", message: "mode must be \"exclude\" or \"include\""))
+        }
+        return .success(m)
+    }
+
+    private static func entries(_ args: [String: Any]) -> Result<[String], MCPArgError> {
+        stringList("entries", noun: "an entry", args)
+    }
+
+    /// A required array of 1...20 entry strings (`entries`, `patterns`).
+    private static func stringList(_ field: String, noun: String,
+                                   _ args: [String: Any]) -> Result<[String], MCPArgError> {
+        guard let raw = args[field] else {
+            return .failure(MCPArgError(field: field, message: "\(field) is required"))
+        }
+        let typeMessage = "\(field) must be an array of strings"
+        guard let list = raw as? [Any] else {
+            return .failure(MCPArgError(field: field, message: typeMessage))
+        }
+        guard entriesRange.contains(list.count) else {
+            return .failure(MCPArgError(field: field,
+                message: "\(field) must hold \(entriesRange.lowerBound) to \(entriesRange.upperBound) items"))
+        }
+        var out: [String] = []
+        for v in list {
+            switch entryString(v, field: field, noun: noun, typeMessage: typeMessage) {
+            case .success(let s): out.append(s)
+            case .failure(let e): return .failure(e)
+            }
+        }
+        return .success(out)
+    }
+
+    /// One entry string under the routing entry limits. `noun` names it in messages
+    /// ("an entry", "a pattern"); errors are reported against `field`.
+    private static func entryString(_ v: Any, field: String, noun: String,
+                                    typeMessage: String) -> Result<String, MCPArgError> {
+        guard let s = v as? String else {
+            return .failure(MCPArgError(field: field, message: typeMessage))
+        }
+        if s.isEmpty { return .failure(MCPArgError(field: field, message: "\(noun) must not be empty")) }
+        if s.count > entryMaxCharacters {
+            return .failure(MCPArgError(field: field, message: "\(noun) must be at most \(entryMaxCharacters) characters"))
+        }
+        if s.utf8.count > entryMaxBytes {
+            return .failure(MCPArgError(field: field, message: "\(noun) must be at most \(entryMaxBytes) bytes"))
+        }
+        if s.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+            return .failure(MCPArgError(field: field, message: "\(noun) must not contain control characters"))
+        }
+        return .success(s)
     }
 
     /// A required selector string, under the same rules for `endpoint` and `profile`.

@@ -12,6 +12,7 @@ and why, in the places where the reasoning is not obvious from the outside.
 - [Connecting](#connecting)
 - [Auto-reconnect](#auto-reconnect)
 - [LAN bypass](#lan-bypass)
+- [Split tunnel modes](#split-tunnel-modes)
 - [Privileged backends](#privileged-backends)
 - [The session cookie](#the-session-cookie)
 - [Only one copy runs at a time](#only-one-copy-runs-at-a-time)
@@ -71,20 +72,30 @@ Layout, top to bottom:
    grey disconnected, followed by the endpoint name when connected. The dot is
    drawn rather than taken from SF Symbols, centred in the same 16pt box the
    symbols occupy, so the column keeps one geometry.
-2. **Profile** and, when connected, the **gateway host** it actually reached.
-   Then **Public IP** unless it is switched off — see [Public IP](#public-ip).
+2. **Profile** and, when connected, **Gateway: <host>**, the gateway it actually
+   reached (a server-rack symbol, so it can't be taken for the public IP's globe).
+   Then **Public IP** unless it is switched off, on two rows (**Direct IP** and
+   **VPN IP**) with split routing — see [Public IP](#public-ip). The pair is one
+   group: the globe on the Direct IP row only, the VPN IP row indented under it.
 3. **Stop Connecting** — only while a connect is in flight (hidden while
    disconnecting, which cannot be cancelled safely), and the only enabled row
    then. Without it a connect that never finished left no way out but quitting.
-4. **Disconnect** when connected, otherwise a "Connect to" header. It is greyed
-   out while an operation is in flight.
+4. **Disconnect** (⌘D) and **Reconnect** (⇧⌘D) when connected, otherwise a
+   "Connect to" header. Both are greyed out while an operation is in flight.
+   Reconnect is a Disconnect followed at once by a Connect to the session's own
+   endpoint, in the profile the session was started with (even if another profile
+   was made active meanwhile), so a changed mode, list or Local network takes
+   effect. It takes the same path as switching endpoints: one busy state, one full
+   teardown, then the normal connect and sign-in. It is greyed out, with the tooltip
+   "The endpoint is no longer in any profile", when that endpoint was removed.
 5. **Endpoints** — favourites if any are marked, otherwise all of them. An "All
    endpoints" submenu appears only when it would reveal something not already
    listed. Only the endpoint in use is marked, with a tick; one being connected
    shows an ellipsis; the rest are unmarked. Giving every row a globe filled the
    column with a glyph that said nothing, since each row *is* an endpoint.
 6. **Profile** submenu, when more than one profile exists, ticking the active one.
-7. **Show / Hide endpoint name**, **Refresh status**, **Settings…**,
+7. **Show / Hide endpoint name**, **Refresh status** (⌘R), **Status…** (⌘I; see [Status
+   window](#status-window)), **Settings…** (⌘,),
    **About AnywayConnect**, then **Check for Updates…** in release builds.
 8. **Quit AnywayConnect**.
 
@@ -137,8 +148,32 @@ sleep with the tunnel down, is not noticed by itself: for up to 60 seconds after
 the last answer, opening the menu still shows the previous address. Use **Refresh
 status** to look again at once.
 
-The address is the one Cloudflare sees. With split routing, destinations that
-bypass the tunnel go out directly and may see a different address.
+With split routing two destinations can see two addresses, so the menu shows both,
+one per row so the menu stays as narrow as with one: `Direct IP: 219.104.140.147 (JP)`
+and `VPN IP: 54.239.1.2 (US)` (each row's tooltip says which destinations see it; a
+side reads `unavailable` or `not checked`). When a lookup changes the number of
+addresses, the second row is inserted or removed in place. Each is asked for
+from a connection bound to its interface (Network.framework's `requiredInterface`,
+the same binding as `IP_BOUND_IF`): the physical interface with the default route for
+the direct address, the utun for the VPN's. A lookup is then the two requests, asked
+together; the rules above apply to it as one. Split routing means Include mode, or
+Exclude mode with something in the list; a full tunnel (Exclude, empty list) and
+disconnected show one address, as before.
+
+A bound socket uses that interface's scoped routes, so each address can be asked for
+only when its interface has a route covering 1.1.1.1. In Exclude mode under a full
+tunnel the utun has the default, and the physical interface keeps a default scoped to
+it (`default 10.0.1.1 UGScIg en0`), which macOS adds once the VPN's service is the
+primary one. In Include mode the default stays physical, and the
+[route owner](#domain-routing-anyway-dnsroute) holds a default route scoped to the
+utun for the whole session (`route add -ifscope utunN default -interface utunN`),
+with or without the Local VPN proxy. Only sockets bound to the utun use it; the system
+default stays on the physical interface. The app asks for the VPN's address whenever
+`netstat` shows a utun route covering 1.1.1.1. When it shows none (a session started
+before the support files were updated, or the owner couldn't add the route) the VPN
+side reads `VPN IP: not checked`, and the row's tooltip says that reconnecting in
+Include mode adds the route. The [Status window](#status-window) shows the same
+addresses, as **Public IP (direct)** and **Public IP (VPN)** rows.
 
 To turn it off, untick **Settings ▸ General ▸ Menu bar ▸ Show public IP in the
 menu** (`general.menubar.showPublicIP` in the config). Off removes the row and the
@@ -176,7 +211,15 @@ drift apart.
 
 ## Settings
 
-Four panes: **General**, **Profiles**, **AI Assistants**, **Logs**.
+Three panes: **General**, **Profiles**, **AI Assistants**. The tunnel log, which was
+a fourth pane, is in the [Status window](#status-window) now.
+
+Rows carry no descriptive text beneath them. A longer explanation sits in the
+control's tooltip, or behind a **?** button whose popover shows the same text. State
+stays visible: the detected openconnect binary is the field's placeholder, the
+Privileged helper row shows its version, and a small line under it says what is
+required and installed whenever an action is needed; the MCP server's state is a
+status row of its own.
 
 ### General
 
@@ -187,9 +230,9 @@ Four panes: **General**, **Profiles**, **AI Assistants**, **Logs**.
 | Active profile | |
 | Menu bar | "Show endpoint name in the menu bar" — the same value the menu's toggle writes. "Show public IP in the menu", on by default. The "?" button beside it opens a popover (same text as its tooltip) saying it asks Cloudflare (1.1.1.1); see [Public IP](#public-ip). |
 | Auto-reconnect | Enable, plus max retries and delay in seconds. |
-| openconnect binary | Blank means automatic; the detected path is shown beneath. |
-| Authorization / Method | Which privileged backend to use. The daemon option is disabled, with an explanation, in a build that has no Developer ID. |
-| Privileged helper | A two-step status: is it installed, and has macOS been told to allow it. Install / Remove, plus **Open Login Items…** |
+| openconnect binary | Blank means automatic; the placeholder (and the tooltip) shows the path found, "Automatic: /opt/homebrew/bin/openconnect". |
+| Authorization / Method | Which privileged backend to use. The **?** beside it explains the selected method and says which path connects will take. The daemon option is disabled in a build that has no Developer ID. |
+| Privileged helper | A two-step status: is it installed, and has macOS been told to allow it. Install / Remove, plus **Open Login Items…** When all is well the installed protocol version follows the word in small grey type ("Installed  v4"). When something needs doing, one small line under the row says what is required, what is installed and why: "Protocol: required v4 · installed v4, older build", "… installed v3, older version", "… · support files changed", "… installed none", "… unknown until approved", "… no reply from daemon" (orange for a fault, grey for a next step). For the root helper it says what Update, Repair or Install will do. With nothing to say the line is collapsed, so no empty row is left under the helper; when it appears the window grows by that line. The full detail is the status's tooltip in every state. |
 
 The helper status is deliberately two lights rather than one, because
 registration and approval fail independently and the remedies differ. "Open
@@ -197,9 +240,9 @@ Login Items…" stays visible in every state: macOS can switch a background item
 off without telling the app, so the route to the toggle must not depend on the
 app having noticed.
 
-The status line also says which path connects will actually take — the privileged
-daemon, the root helper, or an interactive `sudo` prompt — so the effect of installing
-(or not) is visible rather than implied. MCP `get_status` reports the same path from
+The Method **?** (popover and tooltip) also says which path connects will actually
+take — the privileged daemon, the root helper, or an interactive `sudo` prompt — so the
+effect of installing (or not) is visible rather than implied. MCP `get_status` reports the same path from
 the same function.
 
 ### Profiles
@@ -212,6 +255,31 @@ Endpoints can be added by hand, discovered with **Auto-detect…**, or brought i
 with **Import from File…** (Cisco AnyConnect / Secure Client profile XML; other
 formats are not parsed, and the app says so rather than failing quietly).
 
+The detail side has three inner tabs: **Gateway**, **Routing** and **Proxy** (see
+[Local VPN proxy](#local-vpn-proxy)). The pane fills the window's height: making the
+window taller makes the profile list, the Gateway tab's endpoint table, the Routing
+tab's list and the Proxy tab's rule list taller. The auth group's
+note is the field's tooltip, and the favourite star's is the ★ column header's.
+
+The **Routing** tab has three rows: **Split tunnel:** (Exclude / Include, a **?**
+describing both modes and saying that apps using the Local VPN proxy follow the Proxy
+tab's rules instead, and at the line's right a notice when there is something to
+say: an orange warning icon and a short title, **Reconnect required**, **Not applied**
+or **Update required**, with the reason as its tooltip and in a popover on click),
+**Local network:** (**Always direct**, see [LAN bypass](#lan-bypass)), the list,
+labelled **Exclude:** or **Include:** after the mode, with + and − and a **?** for
+the entry syntax. Each list row shows its own status icon (see
+[Per-entry status](#per-entry-status)). The [Status window](#status-window) is
+opened from the menu.
+
+Removing an entry while connected with that profile, when the entry is applied: the
+row stays, dimmed, with a spinner and the tooltip "Removing from the connected VPN…",
+until the live update has finished, and then goes. If the update is refused (and not
+being retried) or can't go live, the row comes back with a failed or reconnect icon
+saying it is still routed and why; removing it again dismisses it. Disconnected, or
+for an entry that wasn't applied, the row goes at once as before.
+Clearing an entry's text is the same as removing it with −, so an emptied row never
+keeps routing; a new row left blank is simply dropped.
 A fresh install ships **zero** profiles and writes no config file until you
 change something. An earlier version seeded an "Example" profile pointing at
 `vpn.example.com`, which was worse than nothing — useless, and undeletable while
@@ -221,17 +289,20 @@ the pane insisted on keeping at least one profile.
 
 | Part | Notes |
 | --- | --- |
-| MCP server | "Allow AI assistants to control AnywayConnect", off by default (`general.mcpEnabled`; this checkbox writes only that value), with a **?** whose popover explains the rest: local socket only, the first-use prompt, that the list is a consent record which does not stop software already running as you, and that turning it off removes the socket and keeps the answers. Beneath it one grey line gives the state: "Off.", "On, local only.", "Couldn't start: …", or that the build is ad-hoc signed. |
+| MCP server | **Enable**, off by default (`general.mcpEnabled`; this checkbox writes only that value), with a **?** whose popover explains the rest: what it lets AI assistants do, local only (a socket on this Mac, nothing listening on the network), the three levels the first-use prompt offers and the prompt for a call outside the level, that the list shows each app's level with Custom… for tools one by one, that the list is a consent record which does not stop software already running as you, and that turning it off removes the socket and keeps the levels. |
+| Status | A dot and a word, as General's Privileged helper: Running (green), Off, Couldn't start with its reason ("Couldn't start: address already in use", orange), or Unavailable in this build; the detail is the tooltip. **Show Config…** sits at the row's right. |
 | Show Config… | Opens a sheet on the Settings window. **Client:** chooses Kiro, Claude Desktop, Claude Code, Cursor, VS Code or Codex CLI; a grey line says where the snippet goes (a file path, or "Run in Terminal"); a read-only, selectable monospaced code area shows the snippet with this bundle's `Contents/MacOS/anyway-mcp`; **Copy** puts exactly that text on the clipboard as a plain string and reads "Copied" for 1.5 s; **Done** (Return or Escape) closes it. The last client is remembered in the app's defaults (`MCPConfigLastClient`), not `config.json`; the default is Kiro. Disabled, with a tooltip, when the helper is missing or the app is running translocated. |
-| Apps | Every app that has asked, newest first: **App** (its name, with the identity beneath in small grey type: `<team> · <signing identifier>`, `no team · <identifier>`, or "unsigned, identified by path"; the tooltip adds the executable's full path), **Decision** (Allowed / Not allowed) and **Date**. "No apps have asked yet." when empty. |
+| Apps | Every app that has asked, newest first: **App** (its name, with the identity beneath in small grey type: `<team> · <signing identifier>`, `no team · <identifier>`, or "unsigned, identified by path"; the tooltip adds the executable's full path; at least 120 pt and takes the rest), **Access** (180 pt: a small popup per row, see below) and **Date** (64 pt, a short date with a two-digit year; the date and time are its tooltip). "No apps have asked yet." when empty. |
+| Access | Each row's popup: **Not allowed**, **Read only**, **Read and change settings**, **Full control**, a separator, then **Custom…** (titled **Custom** when the app is on Custom; the popup's tooltip lists the tools the app may use). The row's context menu has the same five levels (the current one checked) and, after a separator, **Remove**. The change is stored in place (`MCPHostApprovals.setAccess`: same key, same signature requirement or path, the new access and today's date), the list re-sorts with the selection following the app, and the next tool call from that app gets the new level; nothing restarts. A change that allows nothing new (the new set of tools is within the old one) applies at once. A change that allows more first shows a sheet, "Change “Kiro” to Full control?", with what that level allows and the facts the first-use prompt shows: the identity line, the path, the interpreter warning when it applies, and for a signed app "Only this signature is allowed". **Cancel** is the default button (Return) and **Change** has no key equivalent, so a stray keystroke never grants; Cancel puts the popup back, and the change is applied only if the record still has the identity and access it had when the sheet opened. |
+| Custom… | A sheet, "Tools “Kiro” may use", with the identity line, then three groups, **Read**, **Change settings** and **Control**, with one checkbox per tool (titled with the tool's title, the tool name as tooltip), starting from what the app may use now. **Cancel** (Return, also Escape) and **Save** (no key). Save stores Custom with the checked tools, keeping any tool names this build does not know; the sheet is the confirmation, with the same "record unchanged" check. Choosing Custom… on a Custom app reopens the sheet. |
 | Remove, Remove All | Right-aligned under the list. **Remove** forgets the selected app; **Remove All** forgets every answer, with no confirmation (undoing it costs one prompt per app). Removing means "ask again next time". If the file cannot be written, the change holds for this run and a red hint beside the buttons says "Couldn't save the list: …". |
 
 The pane uses General's layout and width: the same right-aligned label column (sized to
 General's widest label), one 400 pt control column, and no paragraphs of text.
 Everything shown comes from the store file, so it is treated as untrusted text: line
 breaks, control and bidi characters are flattened and each value is clipped. In an
-ad-hoc build the checkbox, Show Config…, Remove and Remove All are disabled and the
-list says why. See [Approval](#approval-which-apps-may-use-it).
+ad-hoc build the checkbox, Show Config…, the Access popups, Remove and Remove All are
+disabled and the list says why. See [Approval](#approval-which-apps-may-use-it).
 
 The snippets come from `MCPClientConfig.swift`, a pure function of the client and the
 helper path (Foundation only, so the unit harness covers it). JSON is built with
@@ -249,9 +320,113 @@ the `servers` format in `.vscode/mcp.json` deprecated for new servers) and
 font steps down from 12 pt to 10 pt until the longest snippet fits inside the
 Settings window; a longer path widens the sheet, and past 760 pt it scrolls sideways.
 
-### Logs
+## Status window
 
-The tunnel log, refreshed on a timer, with **Open in Console**.
+**Status…** in the menu (always there, above Settings…; ⌘I while the menu is open)
+opens a window titled "Status". It is resizable; ⌘W, Escape and ⌘. close it (⌘W comes
+from the hidden main menu's File ▸ Close, which closes Settings too).
+Four tabs fill the window, so the layout stays put whatever the connection shows and
+each table takes the whole height. The last one used is remembered, on purpose, so
+someone checking Logs or Routes repeatedly reopens on it (`StatusLastTab` in the
+app's defaults; Overview the first time):
+- **Overview**: a short form in the Settings style: Connection, Profile, Tunnel, VPN
+  DNS, Routing, Local proxy and the public IP (**Public IP**, or **Public IP (direct)**
+  and **Public IP (VPN)** with split routing, as in the menu), each shown only when it
+  has a value. While connected, a **Reconnect** button at the right of the
+  Connection row does what the menu's Reconnect does, under the same rules.
+
+- **Routes**: the routes your settings put in place, with Destination, Path (VPN or
+  Direct), Owner and State. Owners are a list entry as you wrote it (a domain's
+  `/32` reads, for example, "*.honda-sdv.com (portal.honda-sdv.com)": the entry and
+  the name looked up, then "+N more", with every name in the tooltip), an Exclude
+  host name (its connect-time lookup), "Server", "VPN DNS", "VPN gateway", "Local
+  network", and the utun's scoped default: "Scoped default" in Include mode (held for
+  every session) or "Local proxy (scoped)" in Exclude mode; a route two of them asked for (a list network
+  the server also pushes, two host names on one address) is one row naming both. State is "In place" when the system routing
+  table (`netstat -rn -f inet`) has the route on the expected path and "Missing"
+  otherwise. **Added** is when the route went in: a listed domain's `/32` when its
+  first answer was routed, a list entry when the route owner installed it, and the
+  session start for the server's routes, the VPN DNS and gateway routes and the scoped
+  default. A route the owner adopted after a restart keeps its recorded time; one an
+  older owner left without a time shows the adopt time, and the tooltip says so.
+  **Last answer**, for a listed domain's routes only, is the last DNS answer that
+  confirmed the address (kept in memory, so it starts again after an owner restart).
+  Both show today's times as HH:mm:ss, older ones with the date, and the year too
+  when it isn't the current one ("Dec 31 2025 23:55:00"); the tooltip has
+  the full date and time and where the time comes from. A route nobody recorded (the
+  local network, and without a current route owner the "Listed domain" rows) shows
+  "—", with the reason, and Update named where an older route owner is the reason.
+  Click **Owner**, **Added** or **Last answer** to sort by it (again to reverse; rows
+  without a time stay last).
+- **Server Routes**: what the server pushed and what the mode did with it (see
+  [Server Routes](#server-routes)), with **Copy**.
+- **Logs**: a sidebar picks the file, with the log beside it and
+  **Refresh** and **Open in Console** below (which opens the picked file, and beeps
+  instead when it does not exist yet). The sidebar is styled as Settings' profile
+  list: a plain bordered list with 22 pt rows. It has a heading per log type, in small
+  secondary text, which can't be picked, and that type's sessions indented under it;
+  nothing collapses. The pick is remembered
+  (`StatusLastLogType`, `StatusLastLogSession`), as the tab is; the older single choice
+  carries over.
+  - **Groups**: **Connection** (the default) and **Privileged helper**. Both keep one file
+    per session: the current file, which holds the current session or the last one
+    while disconnected, plus `.1` and `.2`, the two sessions before.
+    - Connection: `~/.config/anyway-connect/state/openconnect.log`, written by the app,
+      openconnect, the route wrapper and the DNS forwarder. The app rotates it at the
+      start of each connect, where it used to clear it: by renaming (`.1` → `.2`, the
+      current file → `.1`), then a new empty file with the old one's mode. Its first
+      line is a header with the start time, mode and endpoint, for example
+      `[anyway] session start 2026-12-28T17:42:10Z mode=include endpoint=vpn.example.com name=Office`.
+      If it can't rotate (a symlink at the path, say), the session starts in an empty
+      file as before, and a line says why.
+    - Privileged helper: `/var/log/anyway-connect-helper.log`, the daemon's own log
+      (root:wheel 0644). The daemon rotates it at the start of each tunnel session; the
+      current file also holds what the daemon logged outside a session since then
+      ("listening on", refusals). These files are read through their last 1 MiB only
+      and never written by the app.
+  - **Sessions**: every session by its start, newest first, with the year when it isn't
+    this one: for example "Dec 30 03:16 (Current)", then "Dec 29 02:42". The row's
+    tooltip has the full start time and, for Connection, the endpoint
+    ("Started … · Singapore, SG"), which keeps the sidebar narrow. The start
+    is the Connection header or the helper's first "tunnel started" line; else the
+    file's first timestamped line; else, for the sessions before, the file's
+    modification time. A current file with neither reads "Current". While the window is open the pick follows the session:
+    Current stays on the newest file, and a session before is found again by its start
+    after a connect rotates the files (now as `.2`). A picked session whose file is
+    gone, or rotated out, falls back to Current.
+
+Empty states: "Not connected." on Routes and Server Routes, "(no log yet — connect to
+generate output)" on Connection's Current, "(no previous connection session)" on its
+others, "(no privileged helper log)", "(no previous helper session)" and "(the
+privileged helper log is empty)" on the helper views. While a connect runs, Connection reads "Working…", as the
+menu does. The window refreshes every 2 s while it is open, reading the routes and the
+session's files again on each refresh, and stops when it closes.
+
+Everything comes from files the app can read without privileges: the root-written
+`session`, `server-routes`, `dnsroute.ack`, `dnsroute.pid` and `routes.view` in
+`/var/run/anyway-connect` (all 0644), the app's own record of the applied list
+(`split-live.json`), the log's `pre-route` lines, and the kernel routing table. The
+route owner's ledger (`routes.ledger`) stays root-only (0600); the owner writes
+`routes.view` beside it with only each destination, its owners (`static`,
+`domain:<listed domain>`, …), the names whose answers produced it, and a `time`
+line per route (when it was added, and for a domain route the last answer that
+confirmed it). It is 0644, so
+every account on this Mac can read it: the destinations, the listed domains, the
+names this user looked up under them, and when. The names and Last answer are kept in
+memory, so after an owner restart a route lists none until it is answered again; the
+added times are also in the ledger (`added <dest> <seconds> recorded|adopted` lines,
+which an older owner skips as bad lines), so they survive a restart. Replies that
+change the view are written together, at most once a second, so busy DNS doesn't
+rewrite it per query. An app older than the `time` lines skips them; this app reads a
+view without them as having no times.
+A forwarder older than this view writes none: its domain `/32`s show as "Listed
+domain", and a domain entry is never shown as "Not routed yet".
+
+A domain entry (`x`, `*.x` or `.x`) on the Routing tab is active once the owner holds
+a route for it, from the name itself or any name under it; its tooltip gives the
+route count and up to three of those names. "Not routed yet" means no answer for the
+domain or a name under it has produced a route. A wildcard's apex often has no
+address of its own, so the connect-time lookup of it finding nothing doesn't count.
 
 ## Profiles and endpoints
 
@@ -344,9 +519,9 @@ records the `/var/run/anyway-connect.pid` pid file. The report and the captures 
 addresses, configd service UUIDs, the SSID, and the names of the
 `/etc/resolver/` files and search domains are stripped, while addresses,
 subnets, gateways and route destinations are kept because they are the evidence.
-The bundle also holds `openconnect.log`, copied **before any probe runs**
-because it is truncated on every connect, and `/var/log/anyway-connect-helper.log`,
-the only log here that survives a reboot. Those two are the app's own logs and
+The bundle also holds `openconnect.log` with its `.1` and `.2`, copied **before any
+probe runs** because they rotate on every connect, and `/var/log/anyway-connect-helper.log`
+with its `.1` and `.2`, the only logs here that survive a reboot. Those two are the app's own logs and
 name your endpoints, so glance over them before attaching the bundle anywhere
 public.
 
@@ -359,8 +534,8 @@ call at all.
 
 ## LAN bypass
 
-"My local network" keeps your own subnet reachable while connected, and
-additional routes can be listed under "Also bypass". Exception routes are
+**Local network: Always direct** keeps your own subnet reachable while connected, and
+additional routes can be listed under "Exclude". Exception routes are
 validated in Settings rather than at connect time: the root helper refuses the
 whole tunnel over one bad entry, and that failure would only be visible in the
 log.
@@ -384,7 +559,535 @@ use your own subnet and interface in
 1.0.2 or earlier, **Settings ▸ General ▸ Privileged helper ▸ Update** replaces
 the root-owned `route-wrapper.sh` that still adds the copy. Exception routes
 reached through a router are still added in both the plain and the `-ifscope`
-form, and disconnect withdraws both.
+form, and disconnect withdraws both. Since protocol 1 of the route wrapper these
+routes are added and deleted by the session's route owner, `anyway-dnsroute` (see
+[Domain routing](#domain-routing-anyway-dnsroute)), with the same rules.
+
+This section describes Exclude mode, the default. "Exclude" is the Exclude list;
+Include mode and its own list are described next. **Always direct** is shown in
+both modes because it is one setting the wrapper applies in both; in Include mode it
+matters only when an Include entry covers the LAN (see "Include mode and the LAN"
+below). Its **?** says which, for the selected mode. It applies at the next connect.
+
+## Split tunnel modes
+
+Each profile has a mode, chosen in **Settings ▸ Profiles ▸ Routing ▸ Split tunnel**:
+
+- **Exclude** (the default): everything goes through the VPN except the list,
+  which goes direct. This is the behaviour of every earlier version.
+- **Include**: everything goes direct, and only the list goes through the VPN.
+
+Each mode has its own list, and the table shows the active mode's: "Exclude:"
+(`lanAccess.manualExceptionRoutes`, the same key as before) or "Include:"
+(`lanAccess.includeRoutes`). Switching modes does not touch the other list. A
+config written before the modes existed has neither `splitMode` nor `includeRoutes`
+and decodes as Exclude, an empty Include list and the proxy off. An unknown
+`splitMode` also decodes as Exclude, the full-tunnel direction.
+
+### List entries
+
+- An IPv4 address (`10.1.2.3`, routed as a `/32`) or CIDR (`10.0.0.0/8`; host bits
+  are cleared, so `10.0.0.5/24` becomes `10.0.0.0/24`). IPv6 entries are rejected.
+- A domain. `corp.example`, `*.corp.example` and `.corp.example` all mean the
+  domain **and all its subdomains**. A `*` anywhere else is rejected, and so are
+  regexes. Non-ASCII names must be entered in their `xn--` form.
+- At most 512 entries per list and 256 domains. Settings beeps and reverts an
+  invalid entry. A hand-edited invalid entry is skipped at connect and logged as
+  `skipped invalid entry`; earlier versions refused the whole tunnel over it.
+
+Static entries are installed by the session's route owner, `anyway-dnsroute`, not by
+`vpnc-script`: `route-wrapper.sh` hands it the whole list in `dnsroute.conf` after
+`vpnc-script` has run, and the owner records every route it adds in a root-only
+ledger (`/var/run/anyway-connect/routes.ledger`), so disconnect deletes exactly
+those. openconnect hands the connect-time environment to `reconnect` and
+`disconnect` too, so those two take the user lists from the wrapper's record of the
+list last handed over (`split.state`) instead, which is what lets a list edited while
+connected survive a reconnect (see [Live changes while
+connected](#live-changes-while-connected)). User entries win on conflict: in Exclude
+mode a server include that lies wholly inside one of your excludes is dropped. With
+no user entries, Exclude mode hands `vpnc-script` exactly what the server sent.
+
+In Include mode the wrapper builds `vpnc-script`'s include list from the server's
+includes (minus its `0.0.0.0/0`) and a `/32` for each VPN DNS server, drops the
+server's excludes, and sets `CISCO_IPV6_SPLIT_INC` explicitly so IPv6 is not sent
+into the tunnel. Your entries are not in that list: the route owner adds each one as
+`route add -net X -interface utunN` (a `/32` as `-host`), the same form it uses for a
+domain's answers, so an address moving between your list and a listed domain needs
+no route command, and the form does not depend on the tunnel address, which can
+change on a reconnect. An entry equal to a server include or a VPN DNS `/32` is left
+to `vpnc-script`. It also hides the VPN DNS from `vpnc-script`, so your normal
+connection's DNS stays the system resolver and no `networksetup` call is made. One
+consequence: Include mode publishes no resolver for the VPN's own domain. A name is
+looked up through the VPN DNS only when its domain is in the list, so **to reach
+internal names, list their domain**. The Status window's Server Routes tab shows the
+domain the server pushed.
+
+**Include mode and the LAN.** Include entries inside your LAN are not filtered. An
+entry broader than the LAN loses to the LAN's on-link route by longest-prefix match,
+so the LAN stays direct (**Always direct** keeps it so: the route owner keeps the
+LAN's on-link route, which makes the box a safeguard in Include mode rather than what
+makes it work). An entry equal to the LAN
+fails with "File exists" and leaves the LAN on-link. An entry inside the LAN sends
+those neighbours through the VPN, because that is what was listed.
+
+### Domain routing: `anyway-dnsroute`
+
+Domain entries are routed by the IPs their names resolve to while you are connected.
+A small root-run process, `anyway-dnsroute`, does this, and it is also the session's
+**route owner**: the only writer of every user-list route (your static entries, the
+LAN kept on-link, the utun's scoped default, and the domains' answers).
+The wrapper starts it on every connect, with or without domains, and it runs until
+disconnect. Its DNS listener and resolver entry exist only while domains are listed;
+if they can't be set up the routes are still applied and the session reports domain
+routing as failed.
+
+- **One ledger.** Every route the owner adds is first written to
+  `/var/run/anyway-connect/routes.ledger` (root-only, `anyway-ledger 1`), one line
+  per destination naming its form and its owners (`static`, `lan`, `proxy`,
+  `egress`, `domain:<name>`). A destination owned twice, say a listed domain's answer that is
+  also a static entry, is one entry with two owners, so removing either one leaves
+  the route in place. Routes it finds already in the table and didn't add are never
+  recorded and never deleted, and the LAN's on-link route is never deleted by anyone.
+- **Hand-over.** The wrapper writes the whole desired list into `dnsroute.conf`
+  (version 2, root-only) with a fresh token, then sends SIGHUP to the running owner
+  or starts one. The owner answers in `dnsroute.ack` with the same token: `accepted`
+  once it has read the conf, then `ok`, `refused` or `stopping`, its DNS state, and
+  how many routes it holds. The owner compares the list with its ledger and runs only
+  the difference: removes first, then changed routes, then additions.
+- **Disconnect.** The wrapper sends SIGTERM before `vpnc-script` runs and waits at
+  most 3 s. The owner deletes exactly the routes in its ledger (the proxy's scoped
+  default while the `utun` still exists) and removes the ledger. What doesn't fit in
+  the 3 s finishes in the owner on its own. It also watches openconnect's pid, so a
+  tunnel that dies without a disconnect is cleaned up too.
+- **Crashes.** The kernel routes and the ledger survive an owner that dies; the
+  resolver entry doesn't, so listed domains fall back to the normal resolver until it
+  is back. The next live update or reconnect starts it again, and the app does not
+  wait for either: while connected, its status poll checks `dnsroute.pid`, and when
+  a session that started with a route owner has lost it, the app sends one live
+  update with the unchanged list, which makes the wrapper start the owner. That
+  resend happens once per loss and again only after the owner has been seen running,
+  so a crash loop is not chased. A starting owner whose ledger names the same session
+  adopts every route without a command (`adopted N routes from …routes.ledger`), and
+  one whose ledger names another session deletes exactly what it lists first. A disconnect
+  that finds no owner but a ledger starts one just to sweep it, and the next connect
+  sweeps whatever is still left.
+
+- **Scope.** It publishes a supplemental resolver entry for the listed domains only
+  (`SupplementalMatchDomains`, order 100, pointing at `127.0.0.1:53`, or `:53530`
+  when 53 is taken). Other names never reach it. Its listeners bind `127.0.0.1`
+  only. The entry is a temporary dynamic-store value, so it disappears with the
+  process.
+- **Lookup order.** Include mode asks the VPN DNS first, then your normal DNS.
+  Exclude mode asks your normal DNS first, then the VPN DNS. It moves to the next
+  server on a timeout, SERVFAIL, REFUSED, NXDOMAIN or an empty answer. It never
+  returns REFUSED, because mDNSResponder does not retry another server after one.
+- **Route before reply.** For a listed name, a `/32` for every A record is installed
+  before the answer is sent: through the tunnel in Include mode, via the physical
+  gateway (plain plus `-ifscope` twin) in Exclude mode. Routes last for the session,
+  up to 2000. Every route is recorded in the ledger before it is added, and only
+  recorded routes are ever deleted. Addresses in the LAN, the tunnel's subnet, the
+  VPN DNS servers and the VPN gateway are never routed.
+- **CNAME chains.** mDNSResponder follows a CNAME by asking for the target's own
+  name, through the resolver that matches the target, and a CDN target such as
+  `e1234.a.akamaiedge.net` matches no listed domain. So for a listed name whose
+  answer contains a CNAME, the forwarder returns only the final A or AAAA records, as
+  records of the listed name, with the shortest TTL on the chain, and routes exactly
+  those addresses. An empty or NXDOMAIN answer comes back without the CNAME. Replies
+  without a CNAME, and every unlisted name, pass unchanged. A rebuilt reply is
+  unsigned (no RRSIG, AD clear), which only matters to a DNSSEC-validating client.
+  Other record types (TXT, MX, CNAME itself) asked for a name whose answer has a
+  CNAME come back empty.
+- **IPv6.** In Include mode, while the tunnel has no IPv6, AAAA and HTTPS answers for
+  listed names come back empty, so those names are reached over IPv4 through the
+  tunnel. IPv6 answers are never routed. Otherwise an HTTPS (type 65) record for a
+  listed name is passed only when it is ServiceMode and points at the name itself
+  (TargetName `.`), and its `ipv4hint` addresses are routed before the reply; any
+  other HTTPS answer comes back empty, and browsers fall back to A and AAAA.
+
+Limits that follow from routing by DNS answer:
+
+- **CDNs and shared IPs.** Routing a name's IP moves every site on that IP. Listing a
+  CDN-hosted name in Exclude mode sends other sites on the same CDN addresses
+  direct; in Include mode it sends them through the VPN.
+- **Caches and open connections.** Publishing the entry alone does not reliably
+  flush mDNSResponder's cache, so the route owner flushes it explicitly at connect
+  and after every live update that adds a domain: `/usr/bin/killall -HUP
+  mDNSResponder` (Apple's documented flush; SIGHUP flushes the cache and does not
+  restart mDNSResponder. `launchctl kill` is refused for this system service even
+  as root) and `/usr/bin/dscacheutil -flushcache`, run with fixed arguments
+  and no shell, at most once per 5 s (a burst of edits flushes once), one log line
+  each (`flushed the system DNS cache (…)`). A failed flush is logged and never fails
+  the update. It also looks up each such domain's own name on both the VPN and the
+  physical DNS and routes every address either gives, before the update is
+  confirmed, so an address an app cached from the physical DNS before the domain was
+  listed is routed too (see "Added entries" below). Apps with their own DNS cache
+  (Chrome keeps one for about a minute, the JVM longer) still use what they hold,
+  and connections opened before the change keep their path until they are closed. A
+  CNAME cached by an older forwarder build goes when the new one starts and
+  republishes its entry.
+- **`/etc/resolver` files.** A file for the same domain, or for a subdomain of it,
+  wins over the forwarder's entry, so those names get no route. Settings shows
+  "⚠ *domain* is handled by /etc/resolver/*file*, so it isn't routed by name", and
+  every overlap is logged at connect.
+- **No regex or IPv6 entries,** as above.
+
+**Host names already in an Exclude list.** Before this change an Exclude entry
+like `zoom.us` was looked up once at connect and its addresses bypassed the VPN.
+That snapshot still happens, so no existing route is lost. Once the privileged
+files are updated, the same entry also goes to the forwarder, which is an
+intentional change in what it covers:
+
+- it now covers subdomains too (`zoom.us` also bypasses `*.zoom.us`);
+- a supplemental resolver entry for `zoom.us` appears in `scutil --dns`, ahead of
+  any entry `vpnc-script` publishes for the same domain;
+- lookups for it go to your normal DNS first, so an internal host that shares the
+  public name can resolve to the public address where it used to resolve through the
+  VPN.
+
+Remove the entry, or replace it with the addresses you need, to keep the earlier
+behaviour exactly. Configs with only IPv4 entries are unaffected.
+
+### Live changes while connected
+
+Editing the connected profile's list in **Settings ▸ Profiles ▸ Routing**, or through
+the MCP [routing tools](#routing-tools), applies to the running tunnel, in both modes: adding or removing IPv4 addresses, CIDRs, domains
+and host names, and switching the Local VPN proxy on or off. The app waits 1 s after
+the last saved change, then sends one update, only when the routes, domains or proxy
+setting differ from what was last applied. One update runs at a time; a change saved
+during one is looked at when it finishes. A connect that completes also checks once,
+so an edit made while connecting is not lost. An update that ran into a reconnect, a
+disconnect or another update, or that the route owner didn't confirm, is tried once
+more 5 s later. Each row of the Routing tab's list shows whether it is applied (see
+[Per-entry status](#per-entry-status)); an added domain's tooltip goes on:
+"Connections already open keep their current path. If a site still goes direct,
+reload the page. In Chrome, also use Flush socket pools in
+chrome://net-internals/#sockets and Clear host cache in chrome://net-internals/#dns."
+Chrome keeps its own host cache and open sockets, so without both it can keep using
+an old connection or address for a host that was just routed.
+
+Not live, with the reason on the Split tunnel line's notice (Reconnect required, Not
+applied or Update required; the reason is its tooltip, or click it for a popover) and
+a reconnect icon on each row the VPN doesn't have yet:
+
+- **Switching mode** (Exclude ⇄ Include): "Connected in Exclude mode. Switching to
+  Include takes effect when you reconnect." (or the reverse). It changes the default
+  route and the DNS setup `vpnc-script` owns. Nothing is sent, and the session keeps
+  its own mode's list live; switching back resumes live updates.
+- **Local network: Always direct** applies on the next connect: the wrapper sets the
+  local subnet up at connect, and an update keeps the session's value. Changing it while
+  connected shows Reconnect required ("Local network: Always direct was turned on after
+  connecting; it takes effect when you reconnect."), alone or after the other notice.
+  The session's record keeps the value it connected with (`localNetwork` in
+  `split-live.json`); a session started by an earlier build has none, and says nothing.
+- **Outdated privileged files:** "Click Update in Settings ▸ General to apply them live."
+- **No daemon or root helper:** interactive sudo has no live path, so changes wait for
+  a reconnect.
+- **A session started by an earlier build:** "This session started before live
+  updates; changes take effect when you reconnect."
+- **A failed update:** "Couldn't apply the change to the running VPN: *reason*. It
+  takes effect when you reconnect." (with "Retrying in 5 s." when it is retried). It is
+  on the badge as well as on the rows the VPN lacks, because a refused removal or Local
+  proxy toggle leaves no such row while the old route stays in place. The tunnel is never taken down by an update.
+
+What an update does, run as `route-wrapper.sh` with `reason=update` through the
+daemon (or the root helper when the daemon does not answer):
+
+The wrapper runs no route command for your lists. It records the new list in
+`split.state`, hands it to the route owner in `dnsroute.conf` with SIGHUP (starting
+the owner if it is not running), and waits up to 5 s for `accepted` and 25 s for the
+owner's answer.
+
+- **Removed entries.** The owner deletes each removed static route the way
+  disconnect does. A removed domain's `/32`s are deleted, unless a static entry still
+  owns one, and the resolver entry is republished without it. Deleting the `/32`
+  also cuts connections already open to it, so a removal takes effect at once. When no domains remain the DNS listener and resolver entry
+  go, but the owner keeps running and keeps your static routes.
+- **Added entries.** Static routes are installed at once. For a new domain the
+  owner looks up the domain's own name (type A; IPv6 is never routed) on every VPN
+  DNS and physical DNS server in parallel, at most 1 s per server and about 2 s in
+  all, and routes the union of the answers as owner `domain:<name>` before it
+  confirms the update: into the tunnel in Include mode, out the physical gateway in
+  Exclude mode, with the same guards, cap and CNAME flattening as the forwarder's
+  answers (`pre-route github.com: 3 addresses from 3 of 4 servers, 3 routes added`).
+  Both servers are asked because an app's cached address came from the physical DNS,
+  which in Include mode may differ from the VPN's answer. A lookup that fails or
+  times out is only logged. Installing stops 1.5 s after the lookups end, so a long
+  pasted list is still confirmed in time; an address left over is routed at its
+  first query. Then the system DNS cache is flushed, and every later lookup of the
+  domain or a name under it is routed as it resolves. Connect does the same for every
+  listed domain, with one difference: the VPN DNS cannot answer before the connect
+  is confirmed, because openconnect carries no tunnel traffic until the wrapper (its
+  vpnc-script) has returned. So at connect only the physical DNS answers, and the
+  lookups that got no reply are asked again 1 s, 3 s and 7 s after the confirmation
+  (`pre-route (connect retry 1): …`) until they answer. Connections that are already
+  open keep their path ("Caches and open connections" above).
+- **Host names in Exclude mode.** Nothing is looked up again for a live update. A
+  host name listed at connect keeps the addresses it got then for as long as it stays
+  listed, and loses them when removed. One added while connected has no such
+  snapshot: it is pre-routed like any added domain (its own name looked up on both
+  DNS sets and the answers routed before the update is confirmed), and then routed
+  by name through the forwarder.
+- **An address listed both literally and under a listed domain.** It is one ledger
+  entry with both owners. Adding the static entry, removing the domain, or both in
+  one save changes only the owners and runs no route command; the route goes only
+  when neither owns it any more.
+- **Reconnect** uses the live list, from `split.state` (`using the live list (N
+  routes, M domains)` in the log), and hands it over with `reason=reconnect`. When
+  the physical gateway or interface changed, every gateway route is re-pointed: the
+  old one is deleted and the new one added. Unchanged static routes are added again,
+  because a Wi-Fi toggle can drop them from the kernel. Domain routes are re-added
+  on their next lookup instead. The old LAN's on-link route is left alone and the
+  new one added.
+
+Each update logs `[anyway] live update: …` and the wrapper's
+`[anyway-route] live update (mode M): routes +A -R, domains +A -R, proxy …` to
+`openconnect.log`. The wrapper's exit status is the reason shown on failure: 10 no
+live session (or the route owner refused the list as another session's), 11 mode
+change needs a reconnect, 12 another update is running, 13 unsafe state directory,
+14 interrupted (by a reconnect or disconnect), 15 domain routing isn't running (the
+owner applied the routes but DNS forwarding for the listed domains failed), 16 no
+physical network path was found (nothing was handed over), 17 the route owner
+didn't confirm the change (it isn't running and couldn't be started, or didn't
+answer in time; logged as `; route owner did not confirm`). After any of these the
+app keeps its record of what is applied unchanged, so its next try sends the same
+list again. After a disconnect `update.abort` stays in the state directory until the
+next connect, so an update that arrives late is refused rather than recreating
+files.
+
+### Per-entry status
+
+While connected on the profile shown, each row of the Routing tab's list has an icon;
+its tooltip says why, and VoiceOver reads the kind and the tooltip. Not connected (or
+connected on another profile), only the first two kinds show. Highest priority first:
+
+| Icon | Means |
+| --- | --- |
+| Red ✕ (`xmark.circle.fill`) | Not a valid entry (a hand-edited config); skipped at connect. |
+| Orange triangle | A domain handled by a file in `/etc/resolver`, so it isn't routed by name. |
+| Red triangle | Failed: the route owner didn't start ("See Status"), domain routing isn't running, the update was refused, or a static route is missing from the system routing table or on the wrong path. |
+| Orange ↻ (`arrow.clockwise.circle`) | Not applied to the connected VPN; it takes effect when you reconnect. |
+| Clock | Being applied to the connected VPN. While a connect runs, only the profile being connected shows it ("Connecting; applied when the VPN is up."). |
+| Dashed circle | A domain no lookup has returned an address for yet; it is routed when something looks it up. |
+| Blue merge (`arrow.triangle.merge`) | Active, and overlaps a route the server pushed. |
+| Green ✓ | Active: the static route is in place, or the domain is routed as it is looked up (with the number of addresses the lookup at apply time found). |
+
+The per-domain count is the `pre-route` line's from the log (the connect-time lookup
+for an Exclude host name), because the exact per-domain count is only in the route
+owner's root-only ledger.
+
+The Split tunnel line's orange badge appears when there is something to say: Include
+selected with outdated privileged files ("Include mode needs updated privileged files.
+Click Update in Settings ▸ General."), Exclude with domains and outdated files
+("Domain routing needs updated privileged files; host names are only looked up at
+connect time."), the connected VPN can't take the saved settings live, or the last
+update failed (the reasons above).
+
+### Gated on current privileged files
+
+Include mode and domain routing need the wrapper, `vpnc-script` and `anyway-dnsroute`
+from this version in `/usr/local/libexec/anyway-connect`. An older wrapper would
+ignore the mode and silently run a full tunnel, so:
+
+- The app refuses an Include connect **before sign-in** when the installed files do
+  not match the bundle: "Include mode needs updated privileged files — click Update in
+  Settings ▸ General". The Split tunnel line's badge shows the same warning.
+- The daemon and the root helper read the installed wrapper's protocol marker
+  (`ANYWAY_WRAPPER_PROTOCOL`). They refuse an Include tunnel when the marker is
+  missing (every released wrapper, 1.0.8 and earlier, has none), or when the list has domains and the installed forwarder is
+  missing or not root-owned. A daemon refusal is final; the app does not retry
+  through sudo.
+- Live list updates need marker 1 (the route owner), the XPC protocol 4 and the root
+  helper's argument protocol 5 (this version's files). Both backends refuse a live
+  update when the installed wrapper has no marker or `anyway-dnsroute` is
+  missing, not root-owned or not executable, with or without domains in the list.
+  Older files keep connecting; edits then apply on the next connect. After upgrading,
+  click **Update** in Settings ▸ General ▸ Privileged helper to get live updates back.
+- In Exclude mode the same checks only drop the domains, and the tunnel comes up as
+  before: host names are looked up at connect, and the Split tunnel line's badge says
+  domain routing needs updated files.
+
+**Downgrading.** An older app still reads the Exclude list and LAN setting from the
+same keys and connects as Exclude. Its next save re-encodes its own model, which
+drops `splitMode`, `includeRoutes` and `localProxy` from the file. The Include list
+is then gone, and upgrading again starts in Exclude mode with an empty Include list.
+
+### Server Routes
+
+Each connect logs one line to `openconnect.log` summarising what the server pushed
+and what the mode did with it, for example:
+
+```
+server routes: full tunnel, 108 IPv4 excludes, 0 IPv4 includes, 0 IPv6; DNS 172.17.192.154 172.17.193.64; domain amazon.com; mode include: kept 0 server includes, dropped 108 excludes, added 3 of yours and 2 DNS routes
+```
+
+The full list goes to `/var/run/anyway-connect/server-routes`, removed on
+disconnect. The [Status window](#status-window)'s **Server Routes** tab shows it
+read-only, with Direction ("VPN" or "Direct", the words of the Routes tab's Path
+column), Range and Applied columns ("Yes", "No — Include mode", "No — overridden by
+your list"), and **Copy**. It works in any mode; with no tunnel up it says "Not
+connected.".
+
+While connected in Include mode the menu also shows "Split tunnel: Include". If the
+route owner couldn't start or confirm the session (for example an Exclude connect
+with no physical gateway), none of the list is applied and the menu shows "Your
+routing list isn't applied — see Status". If only DNS forwarding for listed domains
+failed, it shows "Domain routing isn't running — see Status". Either way the app posts
+one notification per session and the tunnel stays up.
+
+### Local VPN proxy
+
+Settings ▸ Profiles ▸ **Proxy**. An optional switch, off by default and independent of
+the mode: **Local proxy: [ ] Enable on 127.0.0.1: [11080]** with a **?**. The app runs
+an unprivileged SOCKS5 proxy on that port (1024–65535, never picked at random; a typed
+port outside that range is refused with a beep and the field reverts; a busy port
+shows "Port 11080 is in use" rather than moving). It speaks SOCKS5 only: a SOCKS4
+client gets SOCKS4's refusal, and anything else, an HTTP GET included, is closed
+without an answer. There is no PAC file.
+
+**Every connection follows the profile's proxy rules** (below), whatever app opened it:
+curl, git, ssh, browsers. For each CONNECT the proxy takes the host the client sent
+(the name, with `socks5h`, or the address) and the first matching rule decides; Default
+covers the rest.
+
+- **Proxy.** The outgoing socket is bound with `IP_BOUND_IF` to the VPN's `utun`, and a
+  name is looked up on the VPN DNS from a socket bound to the `utun`, falling back to
+  the system resolver; the connection itself is still bound to the tunnel. While the
+  VPN is down the connection is refused (SOCKS "network unreachable") and never sent
+  another way.
+- **Direct.** The socket is bound to the physical interface (for example `en0`): the
+  interface of the primary network service, or, under a full tunnel where the `utun`
+  is primary, the first service in the service order that has a router. A name is
+  looked up on that service's own DNS servers, from a socket bound to the same
+  interface, never the VPN DNS; the system resolver is used only when it isn't the
+  VPN's (the VPN is down, or Include mode) and for a name without a dot, which needs
+  the search domains. Loopback addresses are bound to `lo0`. Direct works with the VPN
+  up or down. With no physical service, or no route on it, the connection is refused:
+  a Direct connection is never sent unbound, so it can't end up in the VPN.
+- **Routes for bound sockets.** A bound socket uses the scoped routing table of its
+  interface, so it needs a default route there (live check 4).
+  - Direct: configd keeps a default route on every network service that has a router.
+    In Include mode (and with no VPN) the physical service is primary and its default
+    is the system default. Under a full tunnel vpnc-script makes the `utun` service
+    primary (`OverridePrimary`), and the physical service keeps its router, so its
+    default stays as a scoped route (flag I, for example `default 10.0.1.1 UGScIg en0`).
+    The proxy picks only a service with a router, and the kernel refuses a bound socket
+    with no route, so no fallback is needed in either mode.
+  - Proxy: the `utun` needs its own (`route add -ifscope utunN default -interface
+    utunN`). In Include mode the route owner holds one for every session, from connect
+    to disconnect, whether the proxy is on or not (ledger owners `egress`, plus `proxy`
+    while the proxy is on), so switching the proxy on or off while connected only
+    changes the ledger's owners and runs no route command. In Exclude mode, when the
+    server's split list leaves the default physical, the proxy's live update adds or
+    removes it (owner `proxy`); under a full tunnel the default already goes through
+    the `utun`. The route never changes the system default, and the owner deletes it
+    on disconnect, while the utun still exists. A session started by older support
+    files may lack it in Include mode; the Status row then reads "The VPN has no scoped
+    default route. Reconnect to route all destinations." with an orange dot, the same
+    text as its tooltip.
+- **Log.** One line per connection at most, in the connection log:
+  `[anyway-proxy] <host> → VPN (rule 2, utun10)`, `→ Direct (default, en0)`,
+  `→ Direct (plain name, en0)` or `→ VPN (default, VPN down, refused)`. The same line
+  is written once a minute at most, and no more than 30 lines a minute; the next line
+  written says how many were left out.
+
+The tab, top to bottom:
+
+| Row | Notes |
+| --- | --- |
+| Local proxy | The switch and the port. The **?** says any app on this Mac can connect, each connection follows the rules (Proxy through the VPN, Direct over the normal connection), Proxy connections are refused while the VPN is down and Direct ones still work, and the rules work the same in Exclude and Include mode. |
+| Status | A dot and "Off", "Port N is in use" or "Listening on 127.0.0.1:N · VPN connected / VPN down", refreshed by the app's poll while Settings is shown. **Show Config…** sits at the row's right, as on AI Assistants. |
+| Rules | The rule table and + − ↑ ↓ **?** under it. |
+
+**Rules.** Each profile has its own ordered list, independent of the Exclude/Include
+lists (`lanAccess.localProxy.rules`, each `{"pattern", "action"}`, and
+`lanAccess.localProxy.defaultAction`). For apps that use the proxy these rules decide
+instead of the Routing tab. The table has the columns **Pattern** (editable; the same
+syntax as the routing lists: an IPv4 address, an IPv4 network such as 10.0.0.0/8, or a
+domain, which covers its subdomains in any of the forms `x`, `*.x` and `.x`),
+**Action** (a pop-up: **Proxy** through the VPN, or **Direct**) and an icon column,
+where an invalid pattern shows the red xmark with the reason as its tooltip, as in the
+Routing list. **Default**, with only its own Action pop-up, covers everything no rule
+matches. It is pinned under the table, outside the scrolling rules, so it stays in
+view however many rules there are; it can't be edited, removed, moved, dragged or
+selected, and every drop lands above it.
+
+- **+** adds a blank rule above Default and starts editing it. Its action is the
+  opposite of Default's, since a rule equal to Default would do nothing. Typed text is
+  trimmed; an invalid pattern is refused with a beep and the row keeps what it had; a
+  row left blank is dropped, and clearing a saved rule's text removes the rule, so it
+  stops matching at once. Blank rows are never saved. At most 512 rules.
+- **−** removes the selected rule; **↑** and **↓**, or dragging a row, reorder the rules
+  above Default.
+- **First match wins**, top to bottom, then Default, so the order matters. A network
+  rule matches only a host the app sent as an address: the proxy never looks a name up
+  to decide. Names without a dot and `localhost` always go direct. Invalid rules are
+  skipped.
+- **Proxy fails closed**, for a rule and for a Default of Proxy: while the VPN is down
+  those connections are refused, and while the proxy is off or its port is taken the
+  apps set to it can't connect at all. Nothing meant for the VPN leaks outside it.
+- **Live.** Each edit is saved at once, and the next connection follows it.
+  Connections already open keep their way. The proxy doesn't restart and the tunnel
+  isn't touched: the rules aren't part of the routing state, so no live update or
+  reconnect is needed. MCP clients edit the same list with the
+  [proxy rule tools](#proxy-rule-tools); the tab picks their changes up.
+- The (?) under the list says these rules decide instead of the Routing tab for apps
+  that use the proxy, what Proxy, Direct and Default do, that the order matters, the
+  entry syntax, the address-only networks, plain names and localhost, and that regular
+  expressions and URL wildcards aren't supported. Both are possible later additions,
+  as is a per-rule fallback.
+- The Routing tab's Split tunnel (?) ends with "Apps that use the Local VPN proxy
+  follow the Proxy tab's rules instead."
+- **Separate on purpose.** The routing lists and the proxy rules are not one list.
+  The routing lists become kernel routes, where the longest matching prefix wins and
+  domains are routed as they resolve; the proxy rules are an ordered list matched
+  against the host name an app asks for, where the first match wins. One list can't
+  mean both.
+
+**Migration.** `lanAccess.localProxy.rulesVersion` (currently 1) marks the rules
+format. A profile saved before the rules existed (no `rulesVersion`, no `localProxy`
+or no `lanAccess`) gets rules once, on load, so the proxy decides as its routing list
+did:
+
+| Saved mode | Rules | Default |
+| --- | --- | --- |
+| Include | each Include entry → Proxy | Direct |
+| Exclude (or absent, or unknown) | each Exclude entry → Direct | Proxy |
+| a v1 config file | each exception → Direct | Proxy |
+| `rulesVersion` 1 or higher | as stored | as stored |
+| a new profile | none | Direct |
+
+Entries are trimmed, blank ones skipped, invalid ones kept as typed (shown with the
+icon, skipped by the proxy), the order kept, and the list cut at 512. After that the
+rules are their own: a later edit to the routing lists never changes them. An older
+app drops the three keys when it saves; the next upgrade then migrates again from the
+lists.
+
+**Show Config…: the address and the examples.** It opens a sheet on the Settings window in two sections. The first has the **SOCKS5 proxy** address (`127.0.0.1:<port>`) in monospace with its own small **Copy**, which reads "Copied" for 1.5 s. A separator, then the examples, laid out as AI Assistants' Show Config… (which has the examples section only): **Use with:** chooses a tool, a grey line says where the example goes, and the example for the configured port is in a read-only, selectable monospaced code area. **Copy** puts exactly that text on the clipboard as plain text and reads "Copied" for 1.5 s; **Done** (Return or Escape) closes it. The last tool is remembered in the app's defaults (`LocalProxyLastClient`, apart from MCP's `MCPConfigLastClient`), not `config.json`; the default is the first entry, ZeroOmega / SwitchyOmega, an earlier build's saved `chrome` is read as it, and the removed `system` entry opens the default. The tools are grouped by how they are set up: browsers first, then, after a separator, the command line. `<host>` stands for the host to reach.
+
+| Tool | Where it goes | Example |
+| --- | --- | --- |
+| ZeroOmega / SwitchyOmega | Chrome, Edge or Firefox: the extension's Options page | steps for a SOCKS5 Proxy Profile at 127.0.0.1:<port>; the Proxy tab's rules decide what goes through the VPN |
+| Firefox (built-in) | Settings ▸ General ▸ Network Settings | manual SOCKS v5 with "Proxy DNS when using SOCKS v5" |
+| Shell environment | Run in Terminal, or add to ~/.zshrc | `ALL_PROXY`, `https_proxy` and `http_proxy` set to `socks5h://127.0.0.1:<port>`, `no_proxy` for loopback; read by curl, git and other libcurl tools, which then fail while the proxy is off; tools that ignore them go direct, and some (Python requests, pip without PySocks) read `https_proxy` and fail on `socks5h://` |
+| Git | Run in Terminal | `git config --global http.proxy socks5h://…`, or `http.https://<host>/.proxy` for one host |
+| SSH | ~/.ssh/config, or Terminal | a `Host <host>` block with `ProxyCommand nc -X 5 -x 127.0.0.1:<port> %h %p`, and the same as a one-off `ssh -o` |
+| curl | Run in Terminal | `--socks5-hostname 127.0.0.1:<port>`, or `-x socks5h://…` |
+
+**Exposure.** The proxy listens on loopback only and has no authentication, so **any
+process on this Mac**, run by any local user, can use the VPN through it while it is
+on. In Include mode that is wider than the Include list alone. The Local proxy row's
+(?) says so.
+
+**The removed System proxy option.** Earlier builds had "Use for this Mac's automatic
+proxy configuration" on this tab, which pointed the primary network service at the
+PAC URL and saved the values it replaced under the UserDefaults key
+`SystemProxyRestore`. The option, the PAC file and that state are gone. At launch, if
+the saved state is still there, the app puts those values back once, exactly as
+unticking did: macOS's administrator prompt, then the two automatic proxy
+configuration keys on every service it was applied to (SystemProxyRestore.swift). With
+nothing saved there is no prompt. After a restore the state is deleted. If the prompt
+is cancelled or the write fails, the state is kept, a notification says why, and the
+next launch asks again.
 
 ## Privileged backends
 
@@ -439,10 +1142,33 @@ a root write anywhere on the filesystem. So the daemon:
 - passes `O_NONBLOCK` for the open and clears it afterwards, because a FIFO left
   at that path would otherwise hang the daemon as root, indefinitely.
 
+The daemon's own log, `/var/log/anyway-connect-helper.log` (its launchd
+`StandardErrorPath`, root:wheel 0644), is rotated by the daemon once per tunnel
+session, Linux style: in `startTunnel`, before it logs anything for the session, it
+deletes `.2`, renames `.1` to `.2` and the current file to `.1`, creates a fresh file
+with the old one's owner, group and mode, and points its stderr at it. The current file
+and two previous sessions are kept. A session is one truncation of the app's
+`openconnect.log` (the daemon compares that file's device, inode and birth time, read
+with `lstat`), so the phase-2 attempts of one connect share a file. It renames, never
+copies; a symlink, FIFO or hard link at the log path refuses the rotation, and the new
+file is created with `O_CREAT|O_EXCL|O_NOFOLLOW` (not `O_NOFOLLOW_ANY`: `/var` is a
+symlink to `/private/var`, and `/var/log` is root's). A failed rotation is logged and
+never fails the connect. What the daemon logs outside a session ("listening on",
+refusals) goes to the current file. The XPC interface and its version are unchanged; a
+daemon built before this keeps one growing file until Settings ▸ General ▸ Update.
+
 Both sides report a protocol version and the app refuses a daemon older than it
-expects, falling back to sudo rather than calling it with arguments that mean
-something else. The XPC protocol is **3** and the shell helper's argument
-protocol **4**. 1.0.3 returned to the original arguments — restoring a default
+expects (or one running another build's code, see "The running daemon keeps the old
+binary" below), falling back to sudo rather than calling it with arguments that mean
+something else. The XPC protocol is **4** and the shell helper's argument
+protocol **5**, each one above 1.0.8's 3 and 4, raised for split tunnelling: the
+split mode, domain and local-proxy arguments, and the live list update
+(`updateSplit` / `update-split`), which requires wrapper marker 1 and the owner
+binary and may report exit 17. The daemon answers `updateSplit` off the
+connection's queue: an XPC connection delivers one message at a time, so an update
+that waited for the wrapper inside its handler would hold a Disconnect sent
+meanwhile for up to 33 s; this way Disconnect is delivered at once. Before that
+they were 3 and 4. 1.0.3 returned to the original arguments — restoring a default
 route takes a gateway and an interface, and there is no reconcile — and both
 numbers moved above 1.0.2's 2 and 3, because the check accepts any version at or
 above the expected one and reusing the old numbers would accept a 1.0.2 install
@@ -483,8 +1209,12 @@ argument handling, and two rules follow:
    `brew upgrade openconnect` will not update the copy.
 
 Remaining arguments — protocol, host, fingerprint, resolve, exception routes,
-pids, gateway — are validated against strict patterns, and the host is passed
-after `--` so it can never be read as an option.
+pids, gateway, and `tunnel`'s three newer positional arguments (the mode
+`exclude|include`, a comma-separated domain list or `-`, and the local proxy flag
+`0|1`) — are validated against strict patterns, and the host is passed
+after `--` so it can never be read as an option. `update-split <mode> <routes|-> <domains|-> <0|1>`, the live
+list update, takes the same four split arguments, validated the same way, and execs
+the installed wrapper with `reason=update`, so its exit status is the wrapper's.
 
 To install the sudoers path from a terminal instead of from Settings:
 
@@ -599,21 +1329,40 @@ runs no VPN logic and never launches the app. Each tool call becomes one request
 Unix socket to the running app, which runs it through the same functions the menu
 calls, so busy guards, watchdogs and notifications are the menu's. Off by default
 (**Settings ▸ AI Assistants**, `general.mcpEnabled`); off means the app
-creates no socket. Every tool call also needs the user's approval of the app that
-started the helper; see [Approval](#approval-which-apps-may-use-it).
+creates no socket. Every tool call also needs a permission level, chosen by the user for
+the app that started the helper, that includes the tool; see
+[Approval](#approval-which-apps-may-use-it).
 
 ### Tools
 
 | Tool | Arguments | readOnly | destructive | idempotent | openWorld | Result |
 | --- | --- | --- | --- | --- | --- | --- |
-| `get_status` | none | yes | no | yes | no | `state` (disconnected, connecting, connected, disconnecting), `endpoint` {key, label, host} or null, `profile`, `public_ip` {status, ip, country}, `privileged_helper` {method, ready, detail}, `app_version`, `app_build` |
+| `get_status` | none | yes | no | yes | no | `state` (disconnected, connecting, connected, disconnecting), `endpoint` {key, label, host} or null, `profile`, `public_ip` {status, ip, country}, `public_ips` {direct, vpn} with split routing (each {status: checking, known, unavailable or not_measured, ip, country, reason}; `public_ip` stays the address a request to 1.1.1.1 gets), `privileged_helper` {method, ready, detail}, `app_version`, `app_build` |
 | `list_endpoints` | none | yes | no | yes | no | `profile` (the active one's name), the active profile's `endpoints` (key, label, favorite, current) and all `profiles` as {id, name, active, endpoint_count}, exactly one active. Hosts are left out. |
 | `switch_profile` | `profile`: id or exact name, 1–200 characters | no | no | yes | no | `changed`, `profile` {id, name, endpoint_count} (the now-active one), `message` |
 | `connect` | `endpoint`: key or exact label, 1–200 characters | no | yes | no | yes | `started`, `action` (connect or switch), `endpoint`, `message`; or `already_connected` |
 | `disconnect` | none | no | yes | yes | no | `stopping`, `message` |
-| `refresh_public_ip` | none | yes | no | yes | yes | `public_ip`, as the menu's Refresh status looks it up |
-| `get_logs` | `lines`: 1–500, default 50 | yes | no | yes | no | `lines` (oldest first), `returned`, `redactions`, `truncated` |
+| `refresh_public_ip` | none | yes | no | yes | yes | `public_ip`, and `public_ips` with split routing, as the menu's Refresh status looks them up |
+| `get_logs` | `lines`: 1–500, default 50; `source`: `connection` (default), `helper` (`helper_previous`, deprecated: helper's session 1); `session`: `current` (default), `1`, `2` or a start time in ISO 8601 | yes | no | yes | no | `lines` (oldest first), `returned`, `redactions`, `truncated`, `source`, `session`, `session_start`, `sessions` |
+| `get_routing` | `profile` (optional, id or exact name, 1–200 characters; default the active profile), `include_server_routes` (boolean, default false), `include_session_routes` (boolean, default false) | yes | no | yes | no | `profile` {id, name, active}, `mode`, `exclude`, `include`, `local_network`, `local_proxy` {enabled, port}, `max_entries_per_list` (512), `live_update`, `server_routes`, `session_routes` |
+| `add_routing_entries` | `entries`: 1–20 strings of 1–255 characters (300 bytes); `mode` (optional, exclude or include; default the profile's mode); `profile` (optional) | no | no | yes | no | `changed`, `profile`, `mode`, `added`, `already_listed`, `list`, `live_update`, `message` |
+| `remove_routing_entries` | as `add_routing_entries` | no | yes | yes | no | `changed`, `profile`, `mode`, `removed`, `not_found`, `list`, `live_update`, `message` |
+| `set_routing_mode` | `mode`: exclude or include; `profile` (optional) | no | yes | yes | no | `changed`, `profile`, `mode`, `previous_mode`, `live_update`, `message` |
+| `set_local_vpn_proxy` | `enabled`: boolean; `profile` (optional) | no | no | yes | no | `changed`, `profile`, `local_proxy` {enabled, port}, `live_update`, `message` |
+| `get_proxy_rules` | `profile` (optional) | yes | no | yes | no | `profile` {id, name, active}, `local_proxy` {enabled, port}, `rules` (each {pattern, action, valid, problem?}), `default_action` (proxy or direct), `max_rules` (512) |
+| `add_proxy_rules` | `rules`: 1–20 objects of exactly {`pattern`: 1–255 characters (300 bytes), `action`: proxy or direct}; `profile` (optional) | no | no | yes | no | `changed`, `profile`, `rules`, `default_action`, `added`, `already_listed`, `message` |
+| `remove_proxy_rules` | `patterns`: 1–20 strings of 1–255 characters (300 bytes); `profile` (optional) | no | yes | yes | no | `changed`, `profile`, `rules`, `default_action`, `removed`, `not_found`, `message` |
+| `move_proxy_rule` | `pattern`: 1–255 characters; `to`: integer 0–511, the 0-based index in the resulting list; `profile` (optional) | no | no | yes | no | `changed`, `profile`, `rules`, `default_action`, `from`, `to`, `message` |
+| `set_proxy_default_action` | `action`: proxy or direct; `profile` (optional) | no | yes | yes | no | `changed`, `profile`, `rules`, `default_action`, `previous_default_action`, `message` |
 
+`tools/list` is the same for every client and is not filtered by the client's level:
+the helper answers it without asking the app, levels can change in Settings at any time
+while clients cache the list for an hour, and a hidden tool could never reach the prompt
+that lets the user allow it. Each tool instead carries its permission category, in
+`"_meta": {"me.kairyu.anywayconnect/category": "read" | "settings" | "control"}` and as
+its description's last sentence, `AnywayConnect permission: <category>.` The server's
+instructions say that each app has a level, that a call outside it asks again, and that
+a permission error names the level needed.
 `privileged_helper` names only the method connects use now, the one the General
 pane's "Currently:" line names: `method` is `daemon`, `root_helper` or `none`, and
 `ready` is false only for `none`, where connects fall back to a `sudo` prompt. The
@@ -629,9 +1378,11 @@ present only when not ready and says what to do:
 Every tool has an `inputSchema` and `outputSchema` with `additionalProperties: false`.
 A failed call is a result with `isError: true`, a text `"<code>: <message>"` and no
 `structuredContent`. Codes: `busy`, `no_profile`, `not_found`, `ambiguous`, `disabled`,
-`rate_limited`, `timeout`, `invalid`. The three approval codes, `approval_pending`,
-`approval_declined` and `host_unknown`, are passed through as the app's sentence alone,
-without the `code:` prefix.
+`rate_limited`, `timeout`, `invalid`, and for the routing writes `invalid_entry` and
+`list_full`. The approval codes, `approval_pending`, `approval_declined`,
+`permission_required` and `host_unknown`, are passed through as the app's sentence
+alone, without the `code:` prefix (an older helper prints `permission_required: <sentence>`,
+still readable, so the wire version stays 1).
 
 `connect` returns at once with "Complete sign-in in your browser, then poll get_status
 until state is connected", because SSO happens in the browser. It refuses while the app
@@ -662,6 +1413,127 @@ endpoint with its own label and host even though it now belongs to an inactive p
 (keys are unique only within a profile, so the endpoint is matched by key and host).
 There are no tools to create, edit or delete profiles or endpoints; that stays in
 Settings.
+
+#### Routing tools
+
+`get_routing` and the four writes work on one profile's split-tunnel settings, the ones
+**Settings ▸ Profiles ▸ Routing** edits (`lanAccess` in the config): the mode, the
+Exclude list (`manualExceptionRoutes`), the Include list (`includeRoutes`), "Local
+network: Always direct" (`local_network`) and the Local VPN proxy. `profile` is matched
+like `switch_profile`'s and defaults to the active profile. "Local network: Always
+direct" and the proxy port are read-only
+here; profiles, endpoints and the other settings are not reachable at all.
+
+- **Validation is Settings'.** Each entry has spaces and tabs trimmed and must pass
+  `SplitTunnelRules.parse`, which is what `VPNRunner.isValidExceptionEntry` checks when
+  an entry is typed in the Routing tab: an IPv4 address, an IPv4 CIDR, or a domain
+  (`corp.example`, `*.corp.example` and `.corp.example` all mean the domain and its
+  subdomains). One bad entry refuses the whole call with `invalid_entry`, naming each
+  bad entry with Settings' reason (for example "IPv6 entries aren't supported; use an
+  IPv4 address or network."), and nothing is saved. A list stops at 512 entries, the
+  cap of Settings' **+** button (`list_full`). The wire check before that only bounds
+  sizes: 1–20 entries per call, 255 characters and 300 bytes each, no control
+  characters.
+- **Duplicates.** An entry already listed, written the same way or another way
+  (`GitHub.com`, `*.github.com` for `github.com`; `10.1.2.3/8` for `10.0.0.0/8`), is
+  reported in `already_listed` and not added again. A remove takes every form of the
+  same address, network or domain, or an entry that doesn't parse by its exact text;
+  what isn't listed goes in `not_found`. `changed` is false when nothing changed.
+- **The other mode's list.** An explicit `mode` may name the list of the mode the
+  profile isn't using. That list is saved, but it routes nothing until the mode is
+  switched, so the message adds "‘Work’ uses Include mode, so its Exclude list has no
+  effect until the profile is switched to Exclude mode (set_routing_mode)." and the
+  live update that follows reports `up_to_date`.
+- **The same save path.** A write that changes something saves through `ConfigStore`
+  exactly as the Routing tab does, then calls the same `refresh()`. The config change
+  restarts the same 1 s live-update debounce (see
+  [Live changes while connected](#live-changes-while-connected)). The open Profiles pane
+  takes the saved routing into its working copy straight away (`RoutingSync.merge`,
+  which ignores the pane's own unsaved blank rows), so it shows the change and its next
+  save can't write the old list back; an entry being typed in that profile's list at
+  that moment is dropped. Settings' own edits are in the config the moment they are
+  saved, which is what `get_routing` reads.
+- **`live_update`.** The app counts saved config changes, and each live-update
+  evaluation records the count it read the config at and what it found
+  (`LiveSplit.outcome`, from the same decision the Routing tab's per-row status and
+Split tunnel badge are made from). A
+  write that changed something waits, without blocking the main thread, until an
+  evaluation has covered its change or 7 s have passed. `state` is one of:
+  `applied` (the update went through: "✓ Applied to the connected VPN.", with
+  the open-connections hint after a domain was added), `up_to_date` (the evaluation
+  that covered the write sent nothing, because the VPN already had it: also right after
+  an `applied` one, so an edit that routes nothing never reports `applied`),
+  `needs_reconnect` (a mode switch, a session from before live updates, outdated
+  privileged files or no privileged path, each with the Split tunnel badge's sentence),
+  `refused` (the privileged side refused or failed, with its reason; `will_retry` when
+  the app tries once more 5 s later), `other_profile` (connected on another profile,
+  named in the message), `not_connected` (saved for the next connect), or `pending`
+  (not evaluated yet, or a connect or disconnect is running; poll `get_routing`). A
+  write that lands while an earlier update is running is evaluated only after that one
+  finishes plus the 1 s debounce, so with a slow update it can pass the 7 s and come
+  back `pending`; `get_routing` then shows the outcome once it lands.
+  `reconnect_required` is true exactly for `needs_reconnect`, and `session_profile_id`
+  names the connected session's profile when known. A mode switch while connected
+  always says it needs a reconnect. The proxy switch is applied live in the session's
+  mode; the listener itself follows the active profile.
+- **`server_routes`.** `{available: false}` without a live session; otherwise the
+  session's mode, the gateway, DNS servers and domains the server pushed, and `counts`
+  (`ipv4_vpn`, `ipv4_direct`, `ipv6_vpn`, `ipv6_direct`, `applied`,
+  `dropped_include_mode`, `overridden_by_list`, `invalid`). With
+  `include_server_routes: true` it adds `entries`, each {direction vpn|direct, family
+  ipv4|ipv6, range, status}, the rows of the Status window's Server Routes tab (at
+  most 4000).
+- **`session_routes`.** The Status window's Routes tab for this profile:
+  `{available: false}` without a live session or when the session uses another
+  profile, otherwise `{available: true, count}`. With `include_session_routes: true`
+  it adds `entries`, each {destination, path vpn|direct, owner, state
+  in_place|missing|unknown, added, added_source, last_answer}. `added` and
+  `last_answer` are ISO 8601 in UTC (`2026-12-30T05:02:11Z`) or null when not
+  recorded; `added_source` is `first_answer` (a listed domain's first routed answer),
+  `installed` (a list entry), `adopted` (the route owner restarted without a recorded
+  time, so this is when it took the route over), `session_start` (the server's
+  routes, VPN DNS, VPN gateway and the scoped default) or `unrecorded`. `last_answer`
+  is set only for a listed domain's routes.
+- **Gating.** The routing tools go through the same approval gate, rate limit and
+  on/off check as every other tool. Each write that changes something logs an audit
+  line, `AnywayConnect MCP: action add_routing_entries include 'github.com' profile <id>
+  by <host key>`, with entries flattened to one line. `remove_routing_entries` and
+  `set_routing_mode` are marked destructive, so clients ask before running them.
+#### Proxy rule tools
+`get_proxy_rules`, `add_proxy_rules`, `remove_proxy_rules`, `move_proxy_rule` and
+`set_proxy_default_action` work on one profile's Local VPN proxy rules, the list
+**Settings ▸ Profiles ▸ Proxy** edits (`lanAccess.localProxy.rules` and
+`defaultAction`). They are separate from the Exclude/Include lists, and `profile` is
+matched as for the routing tools. `get_routing`'s result is unchanged: its
+`local_proxy` is still {enabled, port}, with no rules.
+- **Order and Default.** Rules are checked top to bottom and the first one matching a
+  connection decides; `default_action` covers everything else. `proxy` sends the
+  connection through the VPN, refused while the VPN is down; `direct` sends it out over
+  the physical network. The SOCKS proxy applies them to every app that uses it (see
+  [Local VPN proxy](#local-vpn-proxy)). There is no `pac_url`.
+- **Validation and duplicates are the routing lists'.** A pattern is trimmed and must
+  pass `SplitTunnelRules.parse`; one invalid pattern refuses the whole call
+  (`invalid_entry`, "Nothing was changed. '<pattern>': <reason>"). Rule objects have
+  exactly `pattern` and `action`. `add_proxy_rules` appends above the Default; a pattern
+  that is the same address, network or domain as a stored rule (or an earlier one in
+  the call) is not added and comes back in `already_listed` with the stored rule, so
+  changing a rule's action is a remove and an add. The list holds at most 512 rules
+  (`list_full`, nothing changed). `remove_proxy_rules` removes every rule with the same
+  match or exact text and reports the rest in `not_found`. `move_proxy_rule` moves the
+  first matching rule to `to` in the resulting list (`not_found` without a match,
+  `invalid` when `to` is past the last rule). Every rule object is {pattern, action,
+  valid, problem?}; `problem` appears only for an invalid pattern a hand-edited config
+  holds.
+- **Answered at once.** A write that changes something saves through the same
+  `mcpSaveRouting` path as the routing tools (an audit line such as `AnywayConnect MCP:
+  action add_proxy_rules 'corp.example'=proxy profile <id> by <host key>`), and the
+  proxy decides the next connection by the new rules. These writes never touch the tunnel,
+  so they return straight away with no `live_update`. The message says what was saved,
+  then one note: the proxy is off for that profile ("the rules take effect when it is
+  turned on"), the profile isn't the active one ("its rules are served when it is"),
+  or "New connections through the proxy follow the new rules now."
+- **Annotations.** `remove_proxy_rules` and `set_proxy_default_action` are marked
+  destructive; `get_proxy_rules` is read-only.
 
 ### Protocol
 
@@ -729,7 +1601,8 @@ reply: 2 to read the request, 25 for an approval prompt and 10 for the action.
 The checks above prove the peer is our helper, but any process running as you can start
 that helper. So the app also asks who started it. The helper's live **parent** process
 is the AI assistant host (Kiro, Claude Desktop, a script), and every tool call, the
-read-only ones included, is refused until the user has allowed that host. `initialize`,
+read-only ones included, is refused until the user has given that host a permission
+level that includes the tool. `initialize`,
 `tools/list` and `ping` never reach the app, so a client can always list the tools. The
 model is the one kairyu/annotate ships (its ADR 0017, `PeerAuthority`,
 `HostApprovalStore`, `HostApprovalPrompt`), adapted as noted below.
@@ -755,6 +1628,21 @@ directly from its `Kiro Helper (Plugin)` processes, so the parent is
 Claude Desktop 1.11847.5 was not running; its candidates (`Claude`, its helper apps and
 `Contents/Helpers/disclaimer`) are all signed by team `Q6L2SF6YDW`.
 
+**Levels.** Each tool has a category, an exhaustive `switch` on `MCPOp` in
+`MCPWire.swift` (a new tool does not compile without one), and the helper's tool list is
+built from the same enum, so the list and the gate cannot disagree:
+| Tool | Category | Lowest level that includes it |
+| --- | --- | --- |
+| `get_status`, `list_endpoints`, `get_routing`, `get_logs`, `get_proxy_rules` | Read | Read only |
+| `switch_profile`, `add_routing_entries`, `remove_routing_entries`, `set_routing_mode`, `set_local_vpn_proxy`, `refresh_public_ip`, `add_proxy_rules`, `remove_proxy_rules`, `move_proxy_rule`, `set_proxy_default_action` | Change settings | Read and change settings |
+| `connect`, `disconnect` | Control | Full control |
+`refresh_public_ip` keeps `readOnlyHint: true` in its annotations (the hint is about
+data; the category is about permission), and `get_logs` is Read although it shows
+internal host names. The levels (stored as `not_allowed`, `read_only`,
+`read_and_settings`, `full_control`, `custom`): **Not allowed** refuses every call;
+**Read only** allows Read tools; **Read and change settings** Read and Change settings
+tools; **Full control** every tool; **Custom** exactly the tools it lists. A Custom list
+may hold names this build does not know (kept, never granting anything).
 **Unsigned hosts** are those not signed by an Apple-issued identity: ad-hoc,
 linker-signed (every `swiftc`, Go or Rust binary, every Homebrew bottle), self-signed or
 enterprise certificates, or none. They can be approved, and are identified by path,
@@ -766,52 +1654,133 @@ or another program overwriting it. The cdhash is deliberately not part of the ke
 since it would ask again after every rebuild and replacing the file is no harder than
 editing the store.
 
-**The store** is `approved-hosts.json`, mode `0600`, beside the socket in the `0700`
-folder (tests pass a scratch path). Not the keychain: annotate measured that a
+**The store** is `mcp-permissions.json`, mode `0600`, beside the socket in the `0700`
+folder (tests pass a scratch path), with `approved-hosts.json` beside it as the
+migration source and downgrade mirror. Not the keychain: annotate measured that a
 foreign-signed binary could overwrite a keychain item silently, and a foreign read
-blocked on a prompt. Version 1 holds `hosts`, each with exactly `key`, `kind`, `decision`
-(allowed or declined), `decidedAt`, `name`, `path`, and for signed hosts `identifier`,
-`team` and `requirement`. It is read once at launch with `O_NOFOLLOW|O_NONBLOCK` and
-checked on the descriptor, and **any** of these reads as empty, which means "ask
-again": absent, a symlink, not a regular file (a FIFO cannot hang the read), another
-owner, any group or other permission bit, over 1 MiB, not JSON, other top-level keys, a
-version other than the integer 1, over 1000 records, a record with missing, extra or
-mistyped fields, a bad path, identifier, team or requirement, a key that does not match
-its own fields, or a duplicate key. Nothing unreadable ever becomes an allow. The stored
-requirement is only compared with the one read from the live parent, never compiled.
-Writes go to a `0600` temporary file in the checked folder, `fsync`, then `rename`, all
-through the folder's descriptor; a failed write leaves the old file and keeps the answer
-in memory for the run. After launch the in-memory list is the truth and every write
-writes all of it, so a failed write cannot bring back a removed entry. Turning the
-setting off keeps the file.
-
-**The prompt.** The first call from an unknown host (or one whose stored requirement no
-longer matches) opens a panel: "“Kiro” wants to control AnywayConnect", what the tools
-can do, the identity line ("Signed by team … as …", "Signed as … (no team ID)", or
-"Unsigned, identified by path. Whatever program is at this path later gets the same
-answer."), the path, a warning for shells and interpreters ("Allowing it allows
-everything it runs, now and later"), and where to change the answer. **Allow** and
-**Don't Allow** are both remembered. Return, the initial focus and Escape all mean Don't
-Allow, there is no close button, and Allow stays disabled for one second after the panel
-appears, because the asking process chooses that moment. The app brings itself forward
-for it. The call waits on a worker thread, never on main, for up to 25 seconds; calls
-from the same host share one prompt. At most 3 prompts are open and 2 calls wait at
-once; beyond that a call gets `approval_pending` at once, though a new host is still
-asked.
-
+blocked on a prompt. Version 2 holds exactly `version` (the integer 2), `knownTools`
+(the tool names the file was written with) and `clients`, each with exactly `key`,
+`kind`, `level`, `tools`, `decidedAt`, `name`, `path`, and for signed hosts `identifier`,
+`team` and `requirement`. `tools` lists distinct names matching `^[a-z][a-z0-9_]{0,63}$`,
+at most 64, and is empty unless `level` is `custom`; `knownTools` follows the same name
+rule. Both files are read once at launch with `O_NOFOLLOW|O_NONBLOCK` and checked on the
+descriptor, and **any** of these reads as empty, which means "ask again": absent, a
+symlink, not a regular file (a FIFO cannot hang the read), another owner, any group or
+other permission bit, over 1 MiB, not JSON, other top-level keys, the wrong version,
+over 1000 records, a record with missing, extra or mistyped fields, an unknown level,
+tools on a level other than Custom, a bad tool name, a bad path, identifier, team or
+requirement, a key that does not match its own fields, or a duplicate key. Nothing
+unreadable ever becomes an allow. The stored requirement is only compared with the one
+read from the live parent, never compiled. `approved-hosts.json` keeps its version 1
+format: `hosts`, each with `decision` (allowed or declined) in place of `level` and
+`tools`.
+At launch (nothing is written then):
+1. No `mcp-permissions.json`: **migrate** from `approved-hosts.json`, allowed becoming
+   Full control and declined Not allowed, identity and date kept; an unreadable v1 file
+   reads as empty.
+2. A valid `mcp-permissions.json`: use it, then **reconcile** with a readable
+   `approved-hosts.json`. A v1 declined record always wins (the client becomes Not
+   allowed with that record's identity and date); a v1 allowed record for a key the v2
+   file lacks becomes Full control; anything else keeps the v2 record, so a v1 allow
+   never raises a v2 level. With no older build involved this changes nothing, because
+   the mirror is a projection of the v2 file.
+3. An unusable `mcp-permissions.json`: empty; the v1 file is not used as a fallback.
+4. Then the new-tool rule below, in memory.
+Every change writes `approved-hosts.json` first as the projection (Full control as
+allowed, Not allowed as declined, the other levels left out), then
+`mcp-permissions.json`, with `knownTools` = this build's tools plus any names from the
+loaded file this build does not know. Each goes to a `0600` temporary file in the
+checked folder, `fsync`, then `rename`, all through the folder's descriptor; either
+failure leaves the old file, keeps the change in memory for the run and shows "Couldn't
+save the list: …" under the list. After launch the in-memory list is the truth and every
+write writes all of it, so a failed write cannot bring back a removed entry. Turning the
+setting off keeps both files.
+**Downgrade.** The previous release reads only `approved-hosts.json`: Full control
+clients stay allowed and Not allowed stay declined; Read only, Read and change settings
+and Custom clients are absent there, so it asks again with its all-or-nothing prompt and
+can never grant more than the user chose. Its answers go to `approved-hosts.json` only.
+After upgrading again, its Don't Allow answers win, its Allow answers count only for
+clients the new file does not have, and its Remove and Remove All are not seen (the new
+file still has those clients). An old build never deletes `mcp-permissions.json`.
+**New tools added later.** A tool this build has that the file's `knownTools` lacks is
+new. Clients on a level get it by its category, with nothing stored. For a Custom
+client, a new tool of category C is added to its list if and only if the client allows
+every known tool of category C and there is at least one; otherwise it is not. So a
+client that kept all Read tools gets a new Read tool, a client missing any known Control
+tool never gains a new one silently, and a category with no known tool denies. The rule
+is applied at load and saved with the next change.
+**The first prompt.** The first call from an unknown host (or one whose stored
+requirement no longer matches) opens a panel: "“Kiro” wants to use AnywayConnect", "It
+asked to use get_status (Read).", the identity line ("Signed by team … as …", "Signed
+as … (no team ID)", or "Unsigned, identified by path. Whatever program is at this path
+later gets the same answer."), the path, a warning for shells and interpreters
+("Allowing it allows everything it runs, now and later"), and an **Access:** popup with
+**Read only** (selected), **Read and change settings** and **Full control** (each item's
+tooltip names its tools). Custom is not offered here: it needs the checklist in
+Settings. **Allow** stores the chosen level and **Don't Allow** stores Not allowed.
+Return, the initial focus and Escape all mean Don't Allow, there is no close button, and
+Allow stays disabled for one second after the panel appears, because the asking process
+chooses that moment. The app brings itself forward for it. Calls from the same host
+share one prompt; each is then allowed if the chosen level includes its tool, refused
+with `approval_declined` for Don't Allow, and otherwise refused with
+`permission_required` ("That level was just chosen") and a cooldown for that tool.
+**A call outside the level.** For a stored level other than Not allowed that does not
+include the tool, a second panel asks: "“Kiro” wants to use connect", "connect (Connect
+to a VPN endpoint) is a Control tool. “Kiro” is set to Read only.", the identity line
+and path, and "Always Allow This Tool changes “Kiro” to Custom: what it may use now,
+plus connect." Buttons, left to right: **Always Allow This Tool**, **Allow Once** and
+**Deny** (initial focus, Return and Escape); both allow buttons stay disabled for one
+second. Not allowed never asks: it refuses every call.
+- **Allow Once** allows the call or calls waiting on that panel (at most 2) and nothing
+  after. If no call is still waiting (it gave up after 25 s while the panel stayed up),
+  the allowance is kept for the next call of that tool from that app within 60 s. Every
+  tool call is a fresh connection and hosts such as Kiro run for days, so there is no
+  "session" to allow; Always Allow covers repeated use.
+- **Always Allow This Tool** sets the app to Custom: the tools its level allowed, plus
+  any earlier Custom tools (unknown names kept), plus this one. If the app was removed,
+  or no longer matches its record, by the time of the answer, nothing is stored and the
+  waiting calls get `permission_required` (not answered).
+- **Deny** refuses the waiting calls and leaves the level as it is.
+- Closing the panel without an answer, or a panel that could not be shown, refuses the
+  waiting calls with `permission_required` (not answered).
+| Timing | Value |
+| --- | --- |
+| A call waits for any prompt | 25 s |
+| Allow, Allow Once and Always Allow This Tool are armed after | 1 s |
+| No new prompt for the same app and tool after Deny, no answer, or a first-prompt level that does not include it | 60 s |
+| After Allow Once or Always Allow This Tool | no cooldown |
+| An Allow Once with no waiting call is kept for | 60 s, one call |
+| Out-of-level prompts open per app | 1; a call for another tool meanwhile gets `approval_pending` at once |
+| Prompts open overall (both kinds) | 3; calls waiting overall 2 |
+Cooldowns and one-time allowances live in memory only: a relaunch clears them, and so
+do Remove, Remove All and a level change in Settings for that app. Those also close
+the app's open out-of-level prompt, and its waiting call is answered from the new level
+(Not allowed: `approval_declined`; a level without the tool: `permission_required`,
+not answered; a level with the tool: allowed). A prompt's answer counts only if the
+app's level is still the one it asked about. Beyond the limits a
+call gets `approval_pending` at once, though a new host is still asked. The call waits
+on a worker thread, never on main.
 | Code | When | Text (shortened) |
 | --- | --- | --- |
-| `approval_pending` | no answer within 25 s, or no free waiting slot | Waiting for approval in AnywayConnect. It is asking whether “Kiro” may control it; answer the prompt there, then call this tool again. |
+| `permission_required` | Deny | “Kiro” is set to Read only in AnywayConnect, and connect is a Control tool. The user denied this call. To allow it, set “Kiro” to Full control, or to Custom with connect checked, in AnywayConnect's Settings ▸ AI Assistants, then call this tool again. |
+| `permission_required` | no answer | the same, with "The request was not answered." |
+| `permission_required` | within the cooldown | the same, with "AnywayConnect asked about this tool less than a minute ago and won't ask again for N s." |
+| `permission_required` | the first prompt chose a level that does not include the tool | the same, with "That level was just chosen in AnywayConnect." |
+| `approval_pending` | no answer within 25 s, or no free waiting slot | Waiting for approval in AnywayConnect. It is asking whether “Kiro” may use get_status; answer the prompt there, then call this tool again. |
+| `approval_pending` | another out-of-level prompt for this app is open | AnywayConnect is already asking about another tool for “Kiro”. Answer that prompt in AnywayConnect, then call this tool again. |
 | `approval_pending` | 3 prompts already open | AnywayConnect is already asking about other apps… |
-| `approval_declined` | stored Don't Allow | AnywayConnect is set to not allow “Kiro” (answered Don't Allow on 2026-12-14). To change this, open AnywayConnect's Settings ▸ AI Assistants, remove “Kiro” from the list, and call this tool again… |
+| `approval_declined` | Not allowed | AnywayConnect is set to not allow “Kiro” (Not allowed since 2026-12-14). To change this, open AnywayConnect's Settings ▸ AI Assistants and choose an access level for “Kiro”, then call this tool again. |
 | `host_unknown` | the parent has gone | …because that process is no longer running. Restart the MCP server in your AI client. |
 | `host_unknown` | the parent's code changed on disk (`-67034`) | …its code changed on disk while it was running (for example, after an update). Restart that app… |
 | `host_unknown` | any other signature failure | …couldn't verify the code signature … (status N), so it refused the request. |
-
-Turning the setting off while a prompt is open closes it unanswered and the waiting
-call gets the usual "turn it on" error. The audit line of each action names the host's
-key.
-
+The levels needed are Read only, Read and change settings and Full control for Read,
+Change settings and Control tools. Turning the setting off while a prompt is open closes
+it unanswered and the waiting call gets the usual "turn it on" error. The audit line of
+each action names the host's key. The approval log lines name only keys, tool names and
+levels: `approval <key> asked for <tool>`, `approval <key> set to <level> by user`,
+`approval <key> <tool>: once|always|denied|unanswered|cooldown`, `approval <key> changed
+to <level> in Settings` and `approval <key>: new tool <tool> allowed|denied by the
+new-tool rule`; never arguments, entries or results.
 **Residual risk.** This is a record of your consent and makes first use by a new app
 visible. It does not defend against malware running as you. Approval stops a same-user
 process from getting silent control by running the helper directly, unless it starts the
@@ -827,7 +1796,8 @@ for code that already runs as you.
 - Exec into an approved binary works for every signed host: start the helper, then
   `execve` into the approved executable. Its pid and start time survive the exec, and no
   public kernel interface exposes an exec generation.
-- Any same-user process can edit `approved-hosts.json`. A forged allow for a signed key
+- Any same-user process can edit `mcp-permissions.json` and `approved-hosts.json`. A
+  forged allow for a signed key
   only helps code that really carries that identity, because the requirement is
   compared with the live one. For an unsigned path key, planting the entry and the file
   together gives silent access after the next launch.
@@ -842,12 +1812,25 @@ Different from annotate: the call waits for the answer instead of being refused 
 unsigned hosts are keyed by path rather than pinned by cdhash; the parent is resolved on
 every connection with no cache; the store is read through `O_NOFOLLOW|O_NONBLOCK` and
 `fstat` rather than `lstat` then a read; there is no close button and Allow is delayed
-by a second; Remove for the selected app as well as Remove All.
+by a second; Remove for the selected app as well as Remove All; a stored level can be
+changed in place (a wider one confirmed), keeping the identity it was recorded with; and
+access is per level or per tool rather than all or nothing.
 
 ### Logs
 
 `get_logs` reads at most the last 512 KiB of `~/.config/anyway-connect/state/openconnect.log`
-and redacts each line in the app, so a secret never crosses the socket. The app writes
+(`source: "connection"`, the default), or at most the last 1 MiB of the privileged
+helper's log (`source: "helper"`, `/var/log/anyway-connect-helper.log`). `session`
+picks the file, as the Logs tab's sidebar does: `"current"` (the default, the
+current or last session), `"1"` or `"2"` (the `.1` and `.2` files, the two sessions
+before; the numbers 0–2 are accepted too), or a session's start time in ISO 8601,
+which picks the session that started that second (`not_found` when none did). The
+result also has `source` and `session` as picked, `session_start` (ISO 8601 in UTC, or
+null) and `sessions`, every session there is with its `start` and, for Connection, its
+`endpoint`. `source: "helper_previous"` is **deprecated** and kept for older callers:
+it is helper's session 1, and refuses a `session` other than current. Any other
+`source` or `session` is refused, naming the field. It redacts each line in the app,
+whichever the source, so a secret never crosses the socket. The app writes
 only the cookie's length (`COOKIE=<N bytes>`) and phase-1 output never reaches the file,
 but every line is treated as if it might hold a secret anyway. In order: `Cookie:` and
 `Set-Cookie:` headers, `Authorization:` headers and bearer tokens, `COOKIE=…` to the end
@@ -855,7 +1838,8 @@ of the line (except the app's own `COOKIE=<N bytes>`), named session values (`we
 `strapkey`, `DSID`, `SAMLResponse`, `password`, and others), URL query strings, runs of
 40 or more base64url or hex characters (long fingerprints included), and control
 characters other than tab. Each line is cut to 1000 bytes and the whole reply to 512 KiB.
-Internal host names and addresses are kept; the Logs pane shows them too.
+Internal host names and addresses are kept; the Status window's Logs tab shows them
+too.
 
 ## In-app updates
 
@@ -1010,9 +1994,13 @@ An update replaces the app bundle, but not the copies of `route-wrapper.sh` and
 `vpnc-script` in `/usr/local/libexec/anyway-connect`, which are root-owned, nor a
 daemon launchd already has registered. So on the first launch of each new version
 (the defaults key `SupportFilesCheckedBuild` records which build was checked), the
-app compares them with what the new bundle carries. If installed files differ, or the
-running daemon reports an older protocol version than this build needs, it asks
-once:
+app compares them with what the new bundle carries. The scripts must be
+byte-identical. The DNS forwarder `anyway-dnsroute` must carry the same signed code
+(the same cdhash, and the installed copy must validate against it), not the same
+bytes: each build re-signs it with a fresh timestamp, so a rebuild that left the
+forwarder's sources alone differs in a few hundred bytes of signature and must not
+count as a change. If installed files differ, or the running daemon reports an older
+protocol version than this build needs, it asks once:
 
 > **Update AnywayConnect's privileged files?** This version of AnywayConnect changed
 > the route and DNS scripts in /usr/local/libexec/anyway-connect, but this Mac is
@@ -1033,11 +2021,16 @@ Two known limits:
 
 - **The running daemon keeps the old binary.** The daemon never exits on its own, so
   after an update it keeps running the previous version's code until it is
-  re-registered or the Mac restarts. The prompt re-registers it only when the
-  protocol version says it is outdated, so a daemon change that does not bump
-  `PrivilegedProtocol`'s version takes effect only after **Install** again in Settings
-  ▸ General or a restart. Contributors: bump the protocol version for any daemon change
-  that must reach users at update time.
+  re-registered or the Mac restarts. The app therefore counts a daemon as outdated
+  when its protocol version is lower than this build needs **or** when the running
+  process is not the code signed into the bundle's daemon binary (its cdhash, checked
+  with `SecCodeCheckValidity`; `runningDaemonIsBundledBuild`). An unreleased build can
+  answer the same number with different code: a dev daemon from `07d8abf` (protocol 4,
+  which wanted wrapper marker 2) kept running under this branch's protocol 4 (marker 1)
+  and dropped every listed domain. Such a daemon shows "Update required" with
+  "installed v4, older build", connects fall back to sudo meanwhile, and the
+  post-update prompt re-registers it. When the check can't read either side (an
+  unsigned build), the version alone decides, as before.
 - A sudo-helper version bump without a support-file change is not prompted for;
   connects fall back to a password prompt until Install is run again in Settings ▸
   General.
@@ -1079,7 +2072,12 @@ Two known limits:
   and Security only, and signed `${APP_ID}.mcp` with the same identity and hardened
   runtime as the daemon and no entitlements. Notarization covers it as part of the
   bundle, and Sparkle replaces it with the rest of the app.
-- Signing is inner-to-outer with the hardened runtime: the daemon, the MCP helper, then Sparkle's
+- **The DNS forwarder**, `Contents/MacOS/anyway-dnsroute`, the fourth binary,
+  compiled from `AnywayDNSRoute/` and signed `${APP_ID}.dnsroute` the same way, with no
+  entitlements. Installing the privileged helper copies it root-owned into
+  `/usr/local/libexec/anyway-connect`, next to the route wrapper, and only that copy
+  is ever run.
+- Signing is inner-to-outer with the hardened runtime: the daemon, the MCP helper, the DNS forwarder, then Sparkle's
   `Autoupdate`, `Updater.app` and the framework (Sparkle's documented order, with no
   `--deep`), then the app. Library validation only lets the app load a framework
   signed by its own team, which is why Sparkle is re-signed with the app's identity.
@@ -1273,6 +2271,9 @@ build can pass signing and still fail all of them:
   daemon never listens on — so every connect would quietly fall back to sudo. This is
   the only place the two are compared.
 - The bundled `vpnc-script` really does have both `networksetup` calls guarded.
+- **The DNS forwarder** passes the same checks at `Contents/MacOS/anyway-dnsroute`
+  with the `<app id>.dnsroute` identifier, and the wrapper's
+  `ANYWAY_WRAPPER_PROTOCOL` marker agrees with `kRouteWrapperProtocol`.
 - **The MCP helper** is present and executable at `Contents/MacOS/anyway-mcp`, its
   identifier is `<app id>.mcp` and that suffix agrees with
   `kMCPHelperIdentifierSuffix` in `MCPWire.swift`, it verifies `--strict`, has the
@@ -1491,7 +2492,8 @@ release's approval promotes it.
 That same `uninstall` stanza is dangerous while a tunnel is up, and `brew upgrade`
 runs it — so a routine version bump was enough to trigger it, with no warning.
 
-`/usr/local/libexec/anyway-connect` holds `route-wrapper.sh` and `vpnc-script`. The
+`/usr/local/libexec/anyway-connect` holds `route-wrapper.sh`, `vpnc-script` and the
+DNS forwarder `anyway-dnsroute`. The
 wrapper is what openconnect was given as `--script`, and openconnect runs it at
 disconnect to put the routing table and the resolvers back. Delete it from under a
 live tunnel and there is nothing left to undo what the tunnel did: the routes and the
@@ -1584,13 +2586,28 @@ accepting them on first use, so the push cannot be aimed at an impostor host.
 sh test/test-connect-flow.sh
 ```
 
-16 checks driving the connect flow against `test/mock-openconnect.sh` rather than
+74 checks driving the connect flow against `test/mock-openconnect.sh` rather than
 a real gateway, covering argument handling and cookie hygiene. They earn their
 keep: they are what caught a FIFO at the log path blocking the root daemon
 indefinitely.
 
 The tests are hermetic — `mktemp`, the mock, no `HOME`, no sudo, no real
 `openconnect` — which is what lets CI run them unchanged.
+```
+sh test/test-split-tunnel.sh
+```
+A Swift harness for split tunnelling: list parsing and matching, the proxy rules' decision, DNS
+wire parsing, config decode and v1 migration (including `config/config.sample.json`),
+the session and server-routes files, the connect payload, the `anyway-dnsroute`
+forwarder against a recording route executor and a scripted transport (no port 53,
+no `/sbin/route`), and the Local VPN proxy: its SOCKS5 parser, the rule decision per
+CONNECT, the log limiter, the physical-network choice, a listener on `127.0.0.1:11999`
+(an HTTP GET is closed unanswered) and one on `127.0.0.1:11997` whose seams stand in
+for the utun and the physical interface (Proxy and Direct each bound to their
+interface, Proxy refused while the VPN is down, Direct still working, live rule
+updates). It compiles into `/tmp/anyway-scratch/a`, always that path,
+because each distinct executable path costs a separate approval prompt locally. It
+never touches the live config.
 
 ```
 sh test/test-cask-guard.sh
@@ -1669,7 +2686,89 @@ exactly that identifier, an ad-hoc signature and no Team ID. Without a team the 
 can never reach any app, so every `tools/call` takes the fail-closed path.
 `test/mcp-driver.py` then checks both protocol eras, the routing rule and its
 ambiguous cases, the tool schemas and annotations, JSON-RPC errors, silent
-notifications, argument validation, an oversized line and a clean exit on EOF.
+notifications, argument validation (the routing tools' entries, mode, enabled and
+include_server_routes bounds and types included), an oversized line and a clean exit on
+EOF.
+
+```
+sh test/test-mcp-unit.sh
+```
+
+A Swift harness for the MCP routing tools and for changing an answer, built into
+`/tmp/anyway-scratch/a` from the Foundation-only sources and
+`test/mcp-unit/main.swift`. It checks that `tools/list` and the wire ops agree, the
+routing tools' schema bounds against `MCPArgs`, every argument rule, the wire round
+trip, that an entry is accepted exactly when Settings' check accepts it (with
+SplitEntryError's reason), the edits (trimming, explicit modes, duplicates in every
+form, atomic refusal, the 512 cap, removal by form and by exact text), the round trip
+through `AppConfig` decoded from literal JSON (the lists and mode land in the keys the
+Routing tab edits; "Local network: Always direct", the port, endpoints and other profiles are
+untouched), `RoutingSync.merge`, each `LiveSplit.outcome` state from real `decide()`
+inputs (an edit that sends nothing right after an applied one is `up_to_date`), the
+hint for an edit to the other mode's list, the timing a write waits on
+(`LiveSplitScheduler`, `LiveOutcomeLog` and the real `decide`/`outcome` on a fake
+clock: the debounce, coalesced saves, and a write during a running update coming back
+`pending` until the next evaluation), the `live_update` view, the result shapes against the tools' outputSchemas,
+the server-routes summary, profile selection, and permission levels with scratch store
+files and a fake clock: the category table, every level against every tool, Custom lists
+(unknown names kept, never granting), the v2 store's round trip and each rejection,
+migration, reconcile and the v1 mirror a downgrade reads, the new-tool rule on a
+synthetic tool list, `MCPHostApprovals.setAccess`, and the gate's flows (the first
+prompt's answers, Allow Once with and without a waiting call, Always Allow, Deny, no
+answer, the cooldown, one prompt per app, Not allowed never asking, a record removed
+during a prompt) with the exact error texts. It never reads or writes the live config.
+```
+sh test/test-routing-status.sh
+```
+A Swift harness for the routing status model (`AnywayConnect/RoutingStatus.swift`),
+built into `/tmp/anyway-scratch/a` from the Foundation-only sources and
+`test/routing-status/main.swift`: the `netstat -rn -f inet` parser (headers, IPv6,
+scoped and link-layer entries skipped, `default` and short destinations padded), the
+CIDR containment helpers, the route owner's `dnsroute.ack` parser and its file checks
+(root-owned, not group- or world-writable), the log's `pre-route` counts, every
+per-entry status kind in both modes and their priority, the Split tunnel line's
+notice, and the Status window's summary, route rows, server-routes lines and Copy
+text, the public IP menu rows (one, or Direct IP and VPN IP), and General's Privileged
+helper detail in every daemon and root-helper state. Every input is a literal fixture:
+netstat isn't run, nothing under `/var/run` is read, and the live config is never read
+or written.
+```
+sh test/test-window-keys.sh AnywayConnect.app
+```
+An AppKit harness, built from every app source but `main.swift` plus
+`test/window-keys/main.swift` and linked against the built bundle's Sparkle: ⌘W
+(File ▸ Close in the hidden main menu) closes the Status window, stopping its refresh,
+and the Settings window; Status… is ⌘I in both menu layouts and no key runs two
+actions; the public IP rows are retitled, inserted and removed in place, the globe
+on the direct row and a shield on the VPN row, and the Gateway row labelled with a
+server on a network line (externaldrive.connected.to.line.below); General's helper
+detail line collapses when empty and the window refits; Reconnect's menu rows (⇧⌘D,
+enabled per state), the Overview button, the plan (the session's endpoint and
+profile, refused while busy) and the disconnect-then-connect order against a stubbed
+runner. It never
+activates the app, never reads the live config and never starts the helper poll.
+```
+sh test/test-mcp-permissions-ui.sh AnywayConnect.app
+```
+An AppKit harness built the same way from `test/mcp-permissions-ui/main.swift`, with
+stores under `/tmp/anyway-scratch/mcp-ui`: the first prompt's Access popup (Read only by
+default) and its answers, the out-of-level prompt's three buttons, Return and Escape on
+the refusing button and the one-second arming; Settings' Access popups, a narrowing
+change saved at once, a widening one confirmed or cancelled, the Custom… checklist and
+Save going through the real gate, the context menu, Remove and Remove All. With
+`SHOTS_DIR` set it copies four screenshots there. It never activates the app and never
+reads the live config.
+```
+sh test/test-support-files.sh
+```
+Whether an installed root file counts as this build's (`SupportFileIdentity`). It
+compiles `anyway-dnsroute` from its sources with `build-app.sh`'s flags, signs copies
+as `build-app.sh` does, and checks that the same code signed again is current although
+its bytes differ, while a changed source, another identifier, an unsigned bundled copy
+and a tampered or missing installed copy are stale; a verbatim route wrapper is
+current and a one-line change is stale. Without a Developer ID identity it signs ad
+hoc, which has no timestamp, and skips the different-bytes case. Fixtures live in
+`/tmp/anyway-scratch/sf` and are never run.
 
 ```
 sh test/mcp-e2e/run.sh AnywayConnect.app
@@ -1689,7 +2788,9 @@ while busy, never calling connect or disconnect) and `get_status` staying on the
 tunnel's endpoint after a switch to a profile with a same-key endpoint, `nc -U`, a
 `python3` client and an ad-hoc helper being refused, `lsof` showing
 no network socket, the helper replaced on disk while running (refused with `-67034`,
-then recovering), `get_logs` redaction against `test/mcp-e2e/fixture.log`, the rate
+then recovering), `get_logs` redaction against `test/mcp-e2e/fixture.log` and its `.1`,
+`session` by number and by start time, and, for `source` `helper` and the deprecated
+`helper_previous`, `fixture-helper.log` and its `.1`, the rate
 limit and round-trip latency.
 
 For approval, helpers are started through copies of `test/mcp-e2e/launcher.swift` (a
@@ -1697,17 +2798,42 @@ spawn-and-wait stand-in host) signed as `…mcpe2e.launcher`, `…launcherb`, `�
 (Developer ID) and `…launcheradhoc` (ad-hoc); the driver resolves the helper's own pid
 behind each launcher and asserts its parent, so the `lsof` checks look at the helper,
 the host and the launcher separately. The host's prompt is driven through a control
-file and its store is `/tmp/anyway-scratch/mcp-e2e/state/approved-hosts.json`, with a
-3-second wait. Suites: the first call asks once and returns "Waiting for approval"
+file and its store is `/tmp/anyway-scratch/mcp-e2e/state/mcp-permissions.json` with
+`approved-hosts.json` beside it, a 3-second wait and a 2-second cooldown. Suites: the first call asks once and returns "Waiting for approval"
 without hanging, concurrent calls share the prompt, and Allow lets them run; answers
-survive a host restart; a declined host gets the exact text, and every one of the seven
+survive a host restart; a declined host gets the exact text, and every one of the seventeen
 tools is refused for a declined host and pending for an unapproved one, with no action
-run; the same path re-signed is not treated as approved (the running parent gives
+run; a stored Not allowed changed to Full control through the control file (as Settings does)
+lets the same helper's next call through at once with no prompt and no restart, and
+changing it back declines the next call, both saved to the store; the routing tools
+read the stub's routing, refuse invalid entries with Settings' reasons and save
+nothing, report duplicates, save through the stub's save path with an audit line, and
+report `not_connected`, `up_to_date`, `applied` (in the same call), `refused`,
+`needs_reconnect` for a mode switch, and `other_profile`, with server routes while
+connected; an edit to the other mode's list carries the no-effect hint and reports
+`up_to_date` even right after an `applied` one; a write that lands while a 4-second
+update saved from Settings is running comes back `pending` after the 7-second wait,
+and polling `get_routing` then shows `applied`; the proxy rule tools read the stub's
+rules (no `pac_url`), add (trimmed, in order, with an audit line and the stub's save),
+refuse an invalid pattern with nothing changed, report a duplicate written another way
+in `already_listed`, move, refuse a move past the end or of an unknown pattern, remove
+with `not_found`, set the Default, edit another profile by name, all with no
+`live_update`, while `get_routing` keeps its keys; the same path re-signed is not treated as approved (the running parent gives
 `host_unknown` `-67034`, a new one is asked about under its new key), an ad-hoc copy is
 asked about by path, and restoring the signature is allowed with no prompt; an unsigned
 host is keyed by path, and a different unsigned binary at that path is still allowed;
 a parent that is killed gives `host_unknown`, and a `/bin/sh` parent is asked about as
-an interpreter; turning the setting off and on keeps the store byte-identical. On exit
+an interpreter; turning the setting off and on keeps the store byte-identical; and
+suite P: a Read only client gets `get_status`, `get_proxy_rules` and the unfiltered tool
+list, an out-of-level `add_proxy_rules` asks and a Deny refuses it with the exact text, an
+out-of-level `add_routing_entries` asks (the log names the tool), Allow Once lets that
+call run and the next one asks again, Deny gives the exact `permission_required` text,
+an immediate retry gets the cooldown text with no new prompt, after the cooldown it asks
+again, no answer gives the not-answered text, Always Allow makes the client Custom with
+the Read tools plus that tool in `mcp-permissions.json` and absent from
+`approved-hosts.json`, with no prompt next time, `connect` still asks, a Full control
+client is never asked, and a new client answered Read only whose first call is
+`connect` gets the level-chosen text. On exit
 it removes the host (including a restarted one), the helpers, the launchers, the
 scratch directories and the `mcpe2e` Application Support folder.
 

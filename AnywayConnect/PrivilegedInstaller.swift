@@ -37,6 +37,10 @@ enum PrivilegedInstaller {
     static let libexecDir   = "/usr/local/libexec/anyway-connect"
     static let routeWrapper = libexecDir + "/route-wrapper.sh"
     static let vpncScript   = libexecDir + "/vpnc-script"
+    /// The DNS forwarder the route wrapper starts for domain routing. Installed from
+    /// Contents/MacOS rather than Resources: it is a signed executable, sealed by
+    /// the bundle signature that verifyOwnSeal() checks.
+    static let dnsRoute     = libexecDir + "/anyway-dnsroute"
     static let rootHelper   = "/usr/local/sbin/anyway-root-helper.sh"
     static let sudoersFile  = "/etc/sudoers.d/anyway-connect"
 
@@ -50,7 +54,8 @@ enum PrivilegedInstaller {
         var helperUsable = false
         /// The bundle carries what an install would need.
         var canProvision = false
-        /// Installed support files are byte-identical to the bundled ones.
+        /// Installed support files are the bundled ones: the scripts byte-identical,
+        /// the forwarder the same signed code (supportFilesMatchBundle).
         ///
         /// Worth knowing because the installed copies are what actually run, and
         /// they don't update when the app does. A stale route-wrapper.sh sat in
@@ -93,6 +98,7 @@ enum PrivilegedInstaller {
         s.helperUsable = VPNRunner.shared.helperIsUsable()
         s.canProvision = bundledResource("route-wrapper.sh") != nil
                       && bundledResource("vpnc-script") != nil
+                      && bundledExecutable("anyway-dnsroute") != nil
         s.supportFilesUpToDate = s.supportFilesReady && supportFilesMatchBundle()
         return s
     }
@@ -101,14 +107,32 @@ enum PrivilegedInstaller {
     ///
     /// Content comparison rather than timestamps: `install` doesn't preserve mtime,
     /// and a rebuild bumps it whether or not anything changed.
+    ///
+    /// All three files, the forwarder included: an install from before domain routing
+    /// lacks it, so this is false and the first launch of a newer build offers the
+    /// refresh.
+    ///
+    /// The scripts must be byte-identical. The forwarder must carry the same code
+    /// (cdhash), not the same bytes: its signature's timestamp changes with every
+    /// build, so bytes made an app-only rebuild look like a stale forwarder. See
+    /// SupportFileIdentity.
     static func supportFilesMatchBundle() -> Bool {
-        func same(_ bundled: String, _ installed: String) -> Bool {
-            guard let a = bundledResource(bundled),
-                  let x = FileManager.default.contents(atPath: a),
-                  let y = FileManager.default.contents(atPath: installed) else { return false }
-            return x == y
-        }
-        return same("route-wrapper.sh", routeWrapper) && same("vpnc-script", vpncScript)
+        SupportFileIdentity.sameScript(bundled: bundledResource("route-wrapper.sh"), installed: routeWrapper)
+            && SupportFileIdentity.sameScript(bundled: bundledResource("vpnc-script"), installed: vpncScript)
+            && SupportFileIdentity.sameExecutable(bundled: bundledExecutable("anyway-dnsroute"), installed: dnsRoute)
+    }
+
+    /// Whether Include mode and domain routing can run: all three installed files
+    /// root-owned and matching this build's (supportFilesMatchBundle). Cheap, and needs neither sudo
+    /// nor XPC, so connect() can ask before sending the user through SSO.
+    ///
+    /// Deliberately stricter than `supportFilesReady`, which keeps its two-file
+    /// meaning so an existing Exclude install keeps working before it refreshes.
+    /// The root side re-checks the files it will actually run; this is the app's
+    /// view, and the only gate in front of the interactive-sudo path.
+    static func splitTunnelSupportCurrent() -> Bool {
+        isRootOwned(routeWrapper) && isRootOwned(vpncScript) && isRootOwned(dnsRoute)
+            && supportFilesMatchBundle()
     }
 
     /// Root-owned and not writable by group or other — the same test the daemon
@@ -124,6 +148,12 @@ enum PrivilegedInstaller {
         guard let res = Bundle.main.resourceURL?.path else { return nil }
         let p = (res as NSString).appendingPathComponent(name)
         return FileManager.default.fileExists(atPath: p) ? p : nil
+    }
+
+    /// A helper executable in Contents/MacOS, next to the app's own binary.
+    private static func bundledExecutable(_ name: String) -> String? {
+        let p = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/" + name).path
+        return FileManager.default.isExecutableFile(atPath: p) ? p : nil
     }
 
     // MARK: - Install / remove
@@ -169,6 +199,7 @@ enum PrivilegedInstaller {
             "/bin/rm -f \(shq(rootHelper))",
             "/bin/rm -f \(shq(routeWrapper))",
             "/bin/rm -f \(shq(vpncScript))",
+            "/bin/rm -f \(shq(dnsRoute))",
             "/bin/rmdir \(shq(libexecDir)) 2>/dev/null || true",
         ].joined(separator: "; ")
         try runAsRoot(cmd)
@@ -183,11 +214,15 @@ enum PrivilegedInstaller {
         guard let vpncSrc = bundledResource("vpnc-script") else {
             throw Failure.missingResource("vpnc-script")
         }
+        guard let dnsRouteSrc = bundledExecutable("anyway-dnsroute") else {
+            throw Failure.missingResource("anyway-dnsroute")
+        }
 
         var lines = [
             "/usr/bin/install -d -o root -g wheel -m 0755 \(shq(libexecDir))",
             "/usr/bin/install -o root -g wheel -m 0755 \(shq(wrapperSrc)) \(shq(routeWrapper))",
             "/usr/bin/install -o root -g wheel -m 0755 \(shq(vpncSrc)) \(shq(vpncScript))",
+            "/usr/bin/install -o root -g wheel -m 0755 \(shq(dnsRouteSrc)) \(shq(dnsRoute))",
         ]
 
         if backend == .rootHelper {

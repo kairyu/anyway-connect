@@ -11,8 +11,8 @@ import Foundation
 //
 // Every line is still treated as though it could hold a secret — a future -v, a
 // gateway banner, a pasted URL — and redaction runs here, in the app, so a secret
-// never crosses the socket. Internal hosts and addresses are kept: the Logs pane
-// already shows them, and they are what makes the log useful.
+// never crosses the socket. Internal hosts and addresses are kept: the Status window's
+// Logs tab already shows them, and they are what makes the log useful.
 
 enum MCPLogRedactor {
     /// How much of the end of the file is read at most.
@@ -124,5 +124,19 @@ enum MCPLogRedactor {
         var raw = text.components(separatedBy: "\n")
         if raw.last == "" { raw.removeLast() }
         return shape(raw, want: want)
+    }
+    /// The get_logs {source: "helper"} result for one session file (MCPServer.logResult): the helper log's
+    /// current or previous session file, read through HelperLog's byte bound, then
+    /// redacted and capped as above.
+    static func helperTail(url: URL, previous: Bool, lines want: Int) -> [String: Any] {
+        let read = HelperLog.tailLines(url: url)
+        var r = shape(read ?? [], want: want)
+        r["source"] = previous ? "helper_previous" : "helper"
+        if read == nil {
+            r["message"] = previous ? "No previous privileged helper session" : "No privileged helper log"
+        } else if read?.isEmpty == true {
+            r["message"] = "The privileged helper log is empty"
+        }
+        return r
     }
 }

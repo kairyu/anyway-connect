@@ -24,7 +24,12 @@ import Foundation
 private let libexecDir = "/usr/local/libexec/anyway-connect"
 private let routeWrapperPath = libexecDir + "/route-wrapper.sh"
 private let vpncScriptPath = libexecDir + "/vpnc-script"
+private let dnsRoutePath = libexecDir + "/anyway-dnsroute"
 private let pidFilePath = "/var/run/anyway-connect.pid"
+/// launchd's StandardErrorPath for this daemon (build-app.sh's plist).
+private let helperLogPath = "/var/log/anyway-connect-helper.log"
+/// Previous sessions kept beside it: .1 and .2.
+private let helperLogKeep = 2
 
 /// Searched in a fixed order, never taken from an argument.
 private let openconnectCandidates = [
@@ -76,6 +81,10 @@ final class PrivilegedService: NSObject, PrivilegedHelperProtocol {
     /// the unprivileged app rather than becoming root-owned.
     private let clientUID: uid_t
     private var tunnel: Process?
+    /// The app's openconnect.log the helper log was last rotated for: its device, inode
+    /// and birth time. Shared by every connection, so one app session rotates once.
+    private static var rotatedFor: [Int] = []
+    private static let rotationLock = NSLock()
 
     init(clientUID: uid_t) {
         self.clientUID = clientUID
@@ -98,6 +107,26 @@ final class PrivilegedService: NSObject, PrivilegedHelperProtocol {
         let perms = (attrs[.posixPermissions] as? NSNumber)?.int16Value ?? 0
         if perms & 0o022 != 0 { return "\(path) is group- or world-writable" }
         return nil
+    }
+
+    /// The n of the installed route wrapper's `ANYWAY_WRAPPER_PROTOCOL=<n>` line, or 0
+    /// when it carries none (every released wrapper, 1.0.8 and earlier) or cannot be
+    /// read. Include mode, domains and live updates need kRouteWrapperProtocol;
+    /// connecting in plain Exclude mode does not. Reads 64 KiB at
+    /// most: the line sits near the top, and a root path never slurps a file of
+    /// unbounded size. Call only after assertRootOwned(routeWrapperPath) has passed.
+    private func installedWrapperProtocol() -> Int {
+        guard let fh = FileHandle(forReadingAtPath: routeWrapperPath) else { return 0 }
+        defer { try? fh.close() }
+        guard let data = try? fh.read(upToCount: 64 * 1024) else { return 0 }
+        return routeWrapperProtocol(in: String(decoding: data, as: UTF8.self))
+    }
+
+    /// Why the DNS forwarder cannot be started as root, or nil when it can.
+    private func dnsRouteProblem() -> String? {
+        assertRootOwned(dnsRoutePath)
+            ?? (FileManager.default.isExecutableFile(atPath: dnsRoutePath)
+                ? nil : "\(dnsRoutePath) is not executable")
     }
 
     private func findOpenconnect() -> String? {
@@ -137,6 +166,25 @@ final class PrivilegedService: NSObject, PrivilegedHelperProtocol {
         }
     }
 
+    /// Starts this session's helper log: the previous ones become .1 and .2. A session
+    /// is one truncation of the app's openconnect.log, which the app does once per
+    /// connect and which writes a new file, so the phase-2 attempts of one connect (a
+    /// startTunnel each) share a file. Read with lstat: only the name's own metadata,
+    /// nothing a link there points to. A failure is logged and the connect goes on.
+    private func rotateHelperLogForSession(appLog: String) {
+        var st = stat()
+        let key = lstat(appLog, &st) == 0
+            ? [Int(st.st_dev), Int(st.st_ino), Int(st.st_birthtimespec.tv_sec), Int(st.st_birthtimespec.tv_nsec)]
+            : []
+        Self.rotationLock.lock()
+        defer { Self.rotationLock.unlock() }
+        if !key.isEmpty, key == Self.rotatedFor { return }
+        Self.rotatedFor = key
+        if case .failed(let why) = PrivilegedFile.rotateLog(path: helperLogPath, keep: helperLogKeep,
+                                                            redirect: [STDERR_FILENO]) {
+            log("helper log not rotated: \(why)")
+        }
+    }
     // MARK: PrivilegedHelperProtocol
 
     func version(reply: @escaping (Int) -> Void) {
@@ -148,29 +196,42 @@ final class PrivilegedService: NSObject, PrivilegedHelperProtocol {
                      fingerprint: String,
                      resolve: String,
                      autoAddLocalSubnet: Bool,
-                     exceptionRoutes: [String],
+                     splitMode: String,
+                     routes: [String],
+                     domains: [String],
+                     localProxy: Bool,
                      logPath: String,
                      cookie: String,
                      reply: @escaping (Bool, String) -> Void) {
 
+        // Validation and gating refusals carry the "refused: " prefix, which tells the
+        // app not to fall back to sudo: the same request would only be refused again
+        // there, or on the interactive path run with an old wrapper. Transport-level
+        // failures further down (missing install, openconnect missing, launch error,
+        // a tunnel already running) keep their old text so the fallback still happens.
+        func refuse(_ why: String) { reply(false, "refused: " + why) }
+
         // Validate before touching anything, so a bad argument is reported as
-        // such rather than as a missing install.
+        // such rather than as a missing install. The split arguments first, in the
+        // order the design lists them, through the same check updateSplit uses.
+        if let problem = SplitTunnelRules.splitArgumentProblem(mode: splitMode, routes: routes,
+                                                                domains: domains) {
+            return refuse(problem)
+        }
+        let include = splitMode == "include"
         guard PrivilegedValidation.isValidProtocol(protocolName) else {
-            return reply(false, "bad protocol '\(protocolName)'")
+            return refuse("bad protocol '\(protocolName)'")
         }
         guard PrivilegedValidation.isValidHost(host) else {
-            return reply(false, "bad host '\(host)'")
+            return refuse("bad host '\(host)'")
         }
         guard PrivilegedValidation.isValidFingerprint(fingerprint) else {
-            return reply(false, "bad fingerprint")
+            return refuse("bad fingerprint")
         }
         guard PrivilegedValidation.isValidResolve(resolve) else {
-            return reply(false, "bad resolve '\(resolve)'")
+            return refuse("bad resolve '\(resolve)'")
         }
-        for route in exceptionRoutes where !PrivilegedValidation.isValidCIDR(route) {
-            return reply(false, "bad exception route '\(route)'")
-        }
-        guard !cookie.isEmpty else { return reply(false, "empty cookie") }
+        guard !cookie.isEmpty else { return refuse("empty cookie") }
         // The log path used to be accepted on the caller's word, checked only for
         // "absolute, no .., ends in .log". That was a root-write redirection: those
         // three properties are all satisfied by a symlink, and the directory holding
@@ -190,9 +251,35 @@ final class PrivilegedService: NSObject, PrivilegedHelperProtocol {
         // so a genuine divergence is visible instead of silent.
         let pathNote = logPath == logTarget ? ""
             : " (ignored requested log path \(logPath), using \(logTarget))"
+        rotateHelperLogForSession(appLog: logTarget)
 
         if let problem = assertRootOwned(routeWrapperPath) { return reply(false, problem) }
         if let problem = assertRootOwned(vpncScriptPath) { return reply(false, problem) }
+
+        // An old wrapper ignores ANYWAY_SPLIT_MODE and installs the server's full
+        // tunnel, silently, so Include mode must never reach one. The check reads the
+        // root-owned file that will actually run; the app's view of it can be stale.
+        // Exclude mode with domains on an old install degrades to today's behaviour
+        // (the old wrapper would ignore the domains anyway) rather than failing.
+        let staleFiles = "Include mode needs updated support files. Click Update in Settings ▸ General."
+        var domains = domains
+        if include || !domains.isEmpty {
+            guard let allowed = splitDomainsAllowed(include: include, domains: domains,
+                                                    wrapperProtocol: installedWrapperProtocol()) else {
+                return refuse(staleFiles)
+            }
+            if allowed.count != domains.count {
+                log("installed route wrapper predates domain routing; dropping \(domains.count) domain(s)")
+            }
+            domains = allowed
+        }
+        if !domains.isEmpty {
+            if let problem = dnsRouteProblem() {
+                if include { return refuse(staleFiles) }
+                log("\(problem); dropping \(domains.count) domain(s)")
+                domains = []
+            }
+        }
         guard let openconnect = findOpenconnect() else {
             return reply(false, "openconnect not found")
         }
@@ -215,9 +302,17 @@ final class PrivilegedService: NSObject, PrivilegedHelperProtocol {
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
             "ANYWAY_AUTO_SUBNET": autoAddLocalSubnet ? "1" : "0",
             "ANYWAY_VPNC_SCRIPT": vpncScriptPath,
+            "ANYWAY_SPLIT_MODE": splitMode,
+            "ANYWAY_LOCAL_PROXY": localProxy ? "1" : "0",
         ]
-        if !exceptionRoutes.isEmpty {
-            env["ANYWAY_EXCEPTION_ROUTES"] = exceptionRoutes.joined(separator: " ")
+        // Exclude keeps today's variable name, so an old wrapper still applies the
+        // routes; each list goes only under its own mode's name.
+        if !routes.isEmpty {
+            env[include ? "ANYWAY_INCLUDE_ROUTES" : "ANYWAY_EXCEPTION_ROUTES"] =
+                routes.joined(separator: " ")
+        }
+        if !domains.isEmpty {
+            env["ANYWAY_SPLIT_DOMAINS"] = domains.joined(separator: " ")
         }
         task.environment = env
 
@@ -248,8 +343,113 @@ final class PrivilegedService: NSObject, PrivilegedHelperProtocol {
 
         tunnel = task
         writePIDFile(task.processIdentifier)
-        log("tunnel started pid=\(task.processIdentifier) host=\(host)\(logNote)")
+        log("tunnel started pid=\(task.processIdentifier) host=\(host) mode=\(splitMode)\(logNote)")
         reply(true, "started pid \(task.processIdentifier)\(logNote)")
+    }
+
+    func updateSplit(splitMode: String,
+                     routes: [String],
+                     domains: [String],
+                     localProxy: Bool,
+                     logPath: String,
+                     reply: @escaping (Bool, String) -> Void) {
+
+        // Every refusal here is final for the app and carries the prefix, including a
+        // missing or tampered wrapper: there is no session-starting fallback to reach,
+        // and the sudo helper applies the same gates.
+        func refuse(_ why: String) { reply(false, "refused: " + why) }
+
+        // Exactly startTunnel's split validation, so a list accepted at connect is
+        // accepted live and the other way round.
+        if let problem = SplitTunnelRules.splitArgumentProblem(mode: splitMode, routes: routes,
+                                                                domains: domains) {
+            return refuse(problem)
+        }
+        if let problem = assertRootOwned(routeWrapperPath) { return refuse(problem) }
+        // A released wrapper (no marker) has no live update at all. The owner binary
+        // is needed with or without domains: under kRouteWrapperProtocol it is the
+        // only process that adds or removes a user-list route, so an update that
+        // cannot start it could not apply anything while the reply said "applied".
+        let staleFiles = "live updates need updated support files. Click Update in Settings ▸ General."
+        if installedWrapperProtocol() < kRouteWrapperProtocol { return refuse(staleFiles) }
+        if dnsRouteProblem() != nil { return refuse(staleFiles) }
+
+        // The log is derived from the client's uid, as for startTunnel, and the
+        // caller's value only compared.
+        let logTarget = expectedLogPath
+        var logNote = ""
+        if let logTarget = logTarget, logPath != logTarget {
+            logNote = " (ignored requested log path \(logPath), using \(logTarget))"
+        }
+
+        let include = splitMode == "include"
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: routeWrapperPath)
+        task.arguments = []
+        // Exactly this environment and nothing inherited: the wrapper takes the
+        // session from split.state, and anything else in launchd's environment would
+        // only be more input to a root script.
+        var env = [
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "reason": "update",
+            "ANYWAY_SPLIT_MODE": splitMode,
+            "ANYWAY_LOCAL_PROXY": localProxy ? "1" : "0",
+        ]
+        if !routes.isEmpty {
+            env[include ? "ANYWAY_INCLUDE_ROUTES" : "ANYWAY_EXCEPTION_ROUTES"] =
+                routes.joined(separator: " ")
+        }
+        if !domains.isEmpty {
+            env["ANYWAY_SPLIT_DOMAINS"] = domains.joined(separator: " ")
+        }
+        task.environment = env
+        task.standardInput = FileHandle.nullDevice
+        // A file, never a pipe: an update that starts the forwarder leaves it running
+        // in the background holding the wrapper's stderr, and a pipe read to EOF would
+        // block until the forwarder exits.
+        if let logTarget = logTarget, let handle = logHandle(logTarget) {
+            task.standardOutput = handle
+            task.standardError = handle
+        } else {
+            task.standardOutput = FileHandle.nullDevice
+            task.standardError = FileHandle.nullDevice
+            logNote += " (update log disabled: \(logTarget ?? "the calling user's log") could not be opened safely)"
+        }
+
+        // Everything above is synchronous and quick, so a refusal still answers at once.
+        // The wrapper run is not: it waits for the route owner's acknowledgement and
+        // can take up to 30 s plus 3 s after a TERM. NSXPCConnection hands this
+        // connection's next message to us only after this handler returns, so waiting
+        // here held a Disconnect sent during an update for that long. The run, the
+        // wait and the reply go to PrivilegedWork; the handler returns now. Nothing
+        // below touches `tunnel` or any other state stopTunnel and startTunnel use.
+        let note = logNote
+        PrivilegedWork.offConnection {
+            let exited = DispatchSemaphore(value: 0)
+            task.terminationHandler = { _ in exited.signal() }
+            do {
+                try task.run()
+            } catch {
+                return reply(false, "could not run the route wrapper: \(error.localizedDescription)")
+            }
+            // Generous next to the wrapper's own work (its 25 s wait for the owner's
+            // final acknowledgement), and inside the app's 40 s XPC timeout. On expiry
+            // TERM, which the wrapper traps to record what it has handed over and exit 14.
+            if exited.wait(timeout: .now() + 30) == .timedOut {
+                log("live split update still running after 30s; sending SIGTERM")
+                task.terminate()
+                if exited.wait(timeout: .now() + 3) == .timedOut {
+                    log("live split update did not exit after SIGTERM\(note)")
+                    return reply(false, "the route wrapper did not finish")
+                }
+            }
+            let status = task.terminationStatus
+            let text = task.terminationReason == .uncaughtSignal
+                ? "failed (signal \(status))" : LiveSplitExit.text(status: status)
+            log("live split update mode=\(splitMode) routes=\(routes.count) domains=\(domains.count)"
+                + " proxy=\(localProxy ? 1 : 0): \(text)\(note)")
+            reply(task.terminationReason == .exit && status == 0, text)
+        }
     }
 
     func stopTunnel(reply: @escaping (Bool, String) -> Void) {

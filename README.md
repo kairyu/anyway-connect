@@ -14,7 +14,16 @@ The name is a wink at Cisco AnyConnect: it connects *anyway*, on your terms.
 - One menu for everything: connect, switch endpoint, disconnect, with your
   public IP and country (looked up from Cloudflare; can be switched off).
 - A Settings window for profiles, endpoints, LAN bypass, auto-reconnect, launch
-  at login and the privileged helper.
+  at login and the privileged helper, and a **Status…** window with the
+  connection, its routes and the tunnel log. See
+  [Status window](docs/FEATURES.md#status-window).
+- Split tunnelling per profile: **Exclude** (the default) sends a list around the
+  VPN, **Include** sends only a list through it. Lists take IPv4 addresses, CIDRs
+  and domains, and edits apply to a connected tunnel. An optional **Local VPN
+  proxy** (SOCKS5 on `127.0.0.1`) lets chosen apps use the VPN. Its own ordered
+  rules on Profiles ▸ Proxy decide, per connection, what goes through the VPN and
+  what goes out directly, for every app that uses it. See
+  [Split tunnel modes](docs/FEATURES.md#split-tunnel-modes).
 - Reconnects by itself if the tunnel drops, and updates itself.
 - An optional MCP server, off by default, so AI assistants can check and control
   the VPN once you approve them.
@@ -79,14 +88,19 @@ which one is in use; see
 A bundled [Model Context Protocol](https://modelcontextprotocol.io) server lets
 an AI client such as Kiro or Claude Desktop check the status, list and switch
 profiles and endpoints, connect, disconnect, refresh the public IP and read
-recent log lines (with secrets removed).
+recent log lines (with secrets removed), and read or edit a profile's split
+tunnel settings.
 
 1. Turn it on in **Settings ▸ AI Assistants**. It's off by default.
 2. Click **Show Config…**, pick your client (Kiro, Claude Desktop, Claude Code,
    Cursor, VS Code or Codex CLI), and copy the snippet to where the sheet says.
-3. The first time a client uses a tool, AnywayConnect asks whether to allow it,
-   and remembers your answer. **Settings ▸ AI Assistants** lists every app that
-   has asked, where you can remove it.
+3. The first time a client uses a tool, AnywayConnect asks what it may do:
+   **Read only** (status, endpoints, routing, logs), **Read and change settings**
+   (also profiles, routing lists, the local proxy and its rules, and the public IP check) or
+   **Full control** (also connect and disconnect). A call outside that level asks
+   again, to allow it once, always, or not. **Settings ▸ AI Assistants** lists
+   every app that has asked, where you can change its level, pick tools one by
+   one (**Custom…**), or remove it.
 
 The server is local only: nothing listens on the network, and only
 AnywayConnect's own signed helper, running as you, can talk to the app. Your
@@ -125,7 +139,8 @@ file and an approval step. How builds, CI and releases work is in
 ## Compliance note
 
 Keeping your local LAN (or other networks) reachable while connected to a
-corporate VPN may violate that organization's acceptable-use / split-tunnel
+corporate VPN, using Include mode, or sharing the tunnel through the Local VPN
+proxy may violate that organization's acceptable-use / split-tunnel
 policy. This is a generic tool; **you are responsible for using it in
 compliance with the policies of any network you connect to.**
 

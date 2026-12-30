@@ -1,0 +1,4 @@
+[2026-12-14 10:01:00] [anyway-helper] tunnel started pid=4242 host=10.9.9.9 mode=include
+    stderr: cookie=HELPERSECRET1 more
+[2026-12-14 10:05:00] [anyway-helper] fetching https://sso.example/x?token=HELPERSECRET2
+    password=HELPERSECRET3x

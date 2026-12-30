@@ -188,6 +188,67 @@ if [ -f "$MCP" ] && [ -x "$MCP" ]; then
 else
     bad "no executable MCP helper at Contents/MacOS/anyway-mcp"
 fi
+# --- DNS forwarder ----------------------------------------------------------
+# Contents/MacOS/anyway-dnsroute, installed root-owned into
+# /usr/local/libexec/anyway-connect and run as root by the route wrapper for
+# split-tunnel domain entries. The same checks as the MCP helper: a root binary with a
+# broken signature, another team's identity or a bundled library to load is exactly
+# what the bundle seal is meant to rule out.
+DNSR="$APP/Contents/MacOS/anyway-dnsroute"
+if [ -f "$DNSR" ] && [ -x "$DNSR" ]; then
+    ok "DNS forwarder present and executable: Contents/MacOS/anyway-dnsroute"
+    DNSR_IDENT=$(codesign -dv "$DNSR" 2>&1 | sed -n 's/^Identifier=//p' | head -n 1)
+    [ "$DNSR_IDENT" = "$APP_ID.dnsroute" ] && ok "DNS forwarder identifier is $APP_ID.dnsroute" \
+        || bad "DNS forwarder identifier is '${DNSR_IDENT:-unknown}', expected $APP_ID.dnsroute"
+    codesign --verify --strict "$DNSR" >/dev/null 2>&1 \
+        && ok "signature verifies (--strict) on Contents/MacOS/anyway-dnsroute" \
+        || bad "codesign --verify --strict failed on Contents/MacOS/anyway-dnsroute"
+    codesign -dv --verbose=4 "$DNSR" 2>&1 | grep -q "flags=.*runtime" \
+        && ok "hardened runtime on Contents/MacOS/anyway-dnsroute" \
+        || bad "no hardened runtime on Contents/MacOS/anyway-dnsroute"
+    DNSR_TEAM=$(codesign -dv --verbose=4 "$DNSR" 2>&1 | sed -n 's/^TeamIdentifier=//p' | head -n 1)
+    DNSR_APP_TEAM=$(codesign -dv --verbose=4 "$APP" 2>&1 | sed -n 's/^TeamIdentifier=//p' | head -n 1)
+    if [ -z "$DNSR_TEAM" ] || [ "$DNSR_TEAM" != "$DNSR_APP_TEAM" ]; then
+        bad "DNS forwarder has Team ID '${DNSR_TEAM:-unknown}', the app has '${DNSR_APP_TEAM:-unknown}'"
+    elif [ "$DNSR_TEAM" = "not set" ]; then
+        info "DNS forwarder and the app are both ad-hoc signed (no Team ID)"
+    else
+        ok "DNS forwarder has the app's Team ID ($DNSR_TEAM)"
+    fi
+    if codesign -dv --verbose=4 "$DNSR" 2>&1 | grep -q '^Authority='; then
+        ents=$(codesign -d --entitlements - --xml "$DNSR" 2>/dev/null | grep -c '<key>' || true)
+        [ "${ents:-0}" -eq 0 ] && ok "DNS forwarder carries no entitlements" \
+            || bad "DNS forwarder signed with a certificate carries $ents entitlement(s)"
+    fi
+    # System frameworks only: a root process must never load code from the bundle.
+    if otool -L "$DNSR" 2>/dev/null | grep -q '@rpath'; then
+        bad "DNS forwarder links an @rpath library: $(otool -L "$DNSR" | grep '@rpath' | head -n 1 | sed 's/^[[:space:]]*//')"
+    else
+        ok "DNS forwarder links no @rpath libraries"
+    fi
+else
+    bad "no executable DNS forwarder at Contents/MacOS/anyway-dnsroute"
+fi
+# The wrapper protocol marker. The daemon and the helper refuse an Include tunnel or
+# domains or a live list update unless the installed route-wrapper.sh carries
+# ANYWAY_WRAPPER_PROTOCOL of at least kRouteWrapperProtocol (1: Include mode, domains,
+# the live update, and anyway-dnsroute owning every user-list route). A bundle whose wrapper carried less than the
+# constant would install files that can never take a live update, and one carrying
+# more would claim a protocol the daemon does not know, so the two copies must be
+# equal. The same duplicated-literal check as the suffixes.
+WRAPPER_MARKER=$(sed -n 's/^ANYWAY_WRAPPER_PROTOCOL=\([0-9][0-9]*\)$/\1/p' \
+                 "$APP/Contents/Resources/route-wrapper.sh" 2>/dev/null | head -n 1)
+SWIFT_MARKER=$(sed -n 's/^public let kRouteWrapperProtocol = \([0-9][0-9]*\)$/\1/p' \
+               AnywayConnect/PrivilegedProtocol.swift 2>/dev/null)
+if [ -z "$WRAPPER_MARKER" ]; then
+    bad "bundled route-wrapper.sh has no ANYWAY_WRAPPER_PROTOCOL marker"
+elif [ -z "$SWIFT_MARKER" ]; then
+    info "could not read kRouteWrapperProtocol (running outside the source tree)"
+elif [ "$WRAPPER_MARKER" = "$SWIFT_MARKER" ]; then
+    ok "wrapper protocol marker agrees between route-wrapper.sh and PrivilegedProtocol.swift ($SWIFT_MARKER)"
+else
+    bad "wrapper protocol marker disagrees: route-wrapper.sh has $WRAPPER_MARKER, PrivilegedProtocol.swift has $SWIFT_MARKER"
+fi
 
 # --- vpnc-script patch ------------------------------------------------------
 # openconnect runs this as root. Shipping it unpatched is the one outcome the build

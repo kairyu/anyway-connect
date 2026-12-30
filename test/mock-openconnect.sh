@@ -14,6 +14,9 @@
 #   MOCK_FAIL_AUTH=1   -> phase 1 prints an error and exits non-zero
 #   MOCK_DEMAND_CSD=1  -> phase 1 without --csd-wrapper prints the CSD hostscan error
 #                         (to exercise the app's auto-CSD-on-demand retry)
+#   MOCK_RUN_DISCONNECT=1 -> on SIGINT/SIGTERM, run the --script with
+#                         reason=disconnect before exiting, the way real openconnect
+#                         tears a tunnel down (so a test can see the wrapper run twice)
 
 MODE=""
 HOST=""
@@ -69,7 +72,14 @@ if [ "$MODE" = "tunnel" ]; then
     fi
     echo "Mock tunnel up; sleeping until terminated."
     # Stay alive so the app sees a running tunnel; exit cleanly on TERM/INT.
-    trap 'echo "Mock: got signal, exiting"; exit 0' INT TERM
+    on_signal() {
+        if [ "${MOCK_RUN_DISCONNECT:-0}" = "1" ] && [ -n "$SCRIPT" ] && [ -x "$SCRIPT" ]; then
+            reason=disconnect TUNDEV=utunMOCK "$SCRIPT" 2>&1 || true
+        fi
+        echo "Mock: got signal, exiting"
+        exit 0
+    }
+    trap on_signal INT TERM
     while :; do sleep 1; done
 fi
 

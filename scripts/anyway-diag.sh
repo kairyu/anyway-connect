@@ -151,16 +151,22 @@ PRUNED=$(prune_bundles "$DIAG_ROOT" "$RETAIN")
 PRUNED_N=$(printf '%s' "$PRUNED" | grep -c . 2>/dev/null)
 
 # URGENT, AND FIRST: ~/.config/anyway-connect/state/openconnect.log is
-# TRUNCATED ON EVERY CONNECT (VPNRunner.truncateLog). If the user reconnects
-# while reading this script's output — the obvious thing to try during an
-# incident — the only timestamped record of the session that broke is gone.
-# So it is copied before a single probe runs. The same goes, less urgently, for
+# ROTATED ON EVERY CONNECT (VPNRunner.startSessionLog), keeping only two
+# sessions before it as .1 and .2. If the user reconnects a few times while
+# reading this script's output — the obvious thing to try during an incident —
+# the only timestamped record of the session that broke is gone. So all three
+# are copied before a single probe runs. The same goes, less urgently, for
 # /var/log/anyway-connect-helper.log, which is the ONLY log in this system that
 # survives a reboot.
 OC_LOG="$HOME/.config/anyway-connect/state/openconnect.log"
-[ -r "$OC_LOG" ] && cp "$OC_LOG" "$BUNDLE/openconnect.log" 2>/dev/null
-[ -r /var/log/anyway-connect-helper.log ] \
-    && cp /var/log/anyway-connect-helper.log "$BUNDLE/anyway-connect-helper.log" 2>/dev/null
+for f in "$OC_LOG" "$OC_LOG.1" "$OC_LOG.2"; do
+    [ -r "$f" ] && cp "$f" "$BUNDLE/$(basename "$f")" 2>/dev/null
+done
+# The daemon rotates it per tunnel session; .1 and .2 are the two sessions before.
+for f in /var/log/anyway-connect-helper.log /var/log/anyway-connect-helper.log.1 \
+         /var/log/anyway-connect-helper.log.2; do
+    [ -r "$f" ] && cp "$f" "$BUNDLE/$(basename "$f")" 2>/dev/null
+done
 
 # ── Bounded execution ───────────────────────────────────────────────────────
 # macOS ships no timeout(1), and this script has to survive being run on a
@@ -730,6 +736,42 @@ PIDFILE_PID=""
 [ -r /var/run/anyway-connect.pid ] && PIDFILE_PID=$(tr -d ' \n' </var/run/anyway-connect.pid 2>/dev/null)
 if [ -n "$PIDFILE_PID" ] && [ "$OC_RUNNING" -eq 0 ]; then
     line "            the pid file names $PIDFILE_PID but no openconnect is alive — stale pid file"
+fi
+# Split-tunnel state, written by the route wrapper and the route owner
+# (anyway-dnsroute). All of it is world-readable by design except dnsroute.conf,
+# split.state and routes.ledger (all 0600, root-only), which are only listed: the
+# ledger names every route the owner holds and their owners, domains included.
+# Domain names are omitted like the /etc/resolver names below: the server-routes
+# `domain` lines and the forwarder's SupplementalMatchDomains become counts.
+SPLIT_DIR=/var/run/anyway-connect
+if [ -d "$SPLIT_DIR" ]; then
+    line "split state: $SPLIT_DIR"
+    ls -l "$SPLIT_DIR" 2>/dev/null | sed -n '2,$p' | while read -r l; do line "            $l"; done
+    if [ -r "$SPLIT_DIR/session" ]; then
+        line "            session:"
+        head -20 "$SPLIT_DIR/session" 2>/dev/null | while read -r l; do line "              $l"; done
+    fi
+    if [ -r "$SPLIT_DIR/server-routes" ]; then
+        SR_DOMAINS=$(grep -c '^domain ' "$SPLIT_DIR/server-routes" 2>/dev/null)
+        line "            server-routes (first lines, ${SR_DOMAINS:-0} domain line(s) omitted):"
+        grep -v '^domain ' "$SPLIT_DIR/server-routes" 2>/dev/null | head -12 \
+            | while read -r l; do line "              $l"; done
+    fi
+else
+    line "split state: $SPLIT_DIR absent (no Include-mode or domain-routing session)"
+fi
+bounded 5 "$BUNDLE/scutil-dnsroute.txt" sh -c \
+    "printf 'show State:/Network/Service/anyway-dnsroute/DNS\n' | scutil"
+if grep -q 'No such key' "$BUNDLE/scutil-dnsroute.txt" 2>/dev/null \
+   || [ ! -s "$BUNDLE/scutil-dnsroute.txt" ]; then
+    line "dns forwarder: no State:/Network/Service/anyway-dnsroute/DNS key"
+else
+    line "dns forwarder: State:/Network/Service/anyway-dnsroute/DNS is published"
+    awk '/SupplementalMatchDomains/ { skip = 1; n = 0; next }
+         skip && /^[[:space:]]*}/ { skip = 0; printf "SupplementalMatchDomains: %d (names omitted)\n", n; next }
+         skip { n++; next }
+         { print }' "$BUNDLE/scutil-dnsroute.txt" 2>/dev/null \
+        | while read -r l; do line "              $l"; done
 fi
 
 if [ "$OC_RUNNING" -eq 1 ]; then
@@ -1306,8 +1348,8 @@ else
 fi
 if [ -e "$BUNDLE/openconnect.log" ]; then
     line ""
-    line "It also holds openconnect.log (copied FIRST, before any probe, because it"
-    line "is truncated on every connect) and anyway-connect-helper.log (the only"
+    line "It also holds openconnect.log and its .1 and .2 (copied FIRST, before any"
+    line "probe, because they rotate on every connect) and anyway-connect-helper.log (the only"
     line "LIVE log that survives a reboot; this copy of it does too). Those are the"
     line "app's own logs: they name your VPN endpoint hostnames and the sites in"
     line "your exception-route list, so glance over them before attaching the"

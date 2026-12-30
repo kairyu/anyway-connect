@@ -73,7 +73,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     let general = GeneralPane()
     let profiles = ProfilesPane()
     let aiAssistants = AIAssistantsPane()
-    let logs = LogsPane()
     private var tabVC: SettingsTabViewController!
 
     convenience init() {
@@ -97,7 +96,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             (general,  "General",  "gearshape"),
             (profiles, "Profiles", "list.bullet.rectangle"),
             (aiAssistants, "AI Assistants", "sparkles"),
-            (logs,     "Logs",     "doc.plaintext"),
         ]
         for (vc, label, symbol) in panes {
             vc.title = label
@@ -127,11 +125,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         general.reload()
         profiles.reload()
         aiAssistants.reload()
-        logs.refresh()
     }
 
     func windowWillClose(_ notification: Notification) {
-        logs.stopTimer()
         general.stopHelperPolling()
     }
 }
@@ -260,7 +256,8 @@ final class SettingsTabViewController: NSTabViewController {
             return
         }
         let natural = pane.paneContentSize()
-        win.contentMinSize = NSSize(width: pane.minimumWidth, height: max(260, natural.height - 220))
+        let minHeight = pane.minimumContentHeight ?? max(260, natural.height - 220)
+        win.contentMinSize = NSSize(width: pane.minimumWidth, height: minHeight)
         win.contentMaxSize = NSSize(width: 1400, height: 1200)
     }
 }
@@ -275,13 +272,25 @@ class SettingsPane: NSViewController {
     /// True for panes containing a scrollable list, which per the guideline may
     /// offer the zoom button and window resizing.
     var isResizablePane: Bool { false }
+    /// True for a pane whose content stretches to the window's height (its lists
+    /// grow), so the body is pinned to the bottom instead of floating at the top.
+    var fillsHeight: Bool { false }
+    /// The smallest content height the window may be resized to; nil keeps the
+    /// default allowance below the natural height.
+    var minimumContentHeight: CGFloat? { nil }
 
     /// Subclasses return the pane's single root content view.
     func content() -> NSView { NSView() }
 
+    /// The pane's content, as content() returned it.
+    private var body: NSView?
+    /// body's fitting height when measuredSize was last set.
+    private var measuredBodyHeight: CGFloat = 0
+
     override func loadView() {
         let root = NSView()
         let body = content()
+        self.body = body
         body.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(body)
 
@@ -291,7 +300,9 @@ class SettingsPane: NSViewController {
             body.topAnchor.constraint(equalTo: root.topAnchor, constant: padding),
             body.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: padding),
             body.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -padding),
-            body.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor, constant: -padding),
+            fillsHeight
+                ? body.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -padding)
+                : body.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor, constant: -padding),
             root.widthAnchor.constraint(greaterThanOrEqualToConstant: minimumWidth),
             naturalW,
         ])
@@ -306,7 +317,30 @@ class SettingsPane: NSViewController {
         super.viewDidLoad()
         view.layoutSubtreeIfNeeded()
         measuredSize = view.fittingSize
+        measuredBodyHeight = body?.fittingSize.height ?? 0
+        // NSTabViewController holds the selected pane at its preferredContentSize
+        // (priority 501, above the window's stay-put), which would pull a pane whose
+        // lists follow the window back to this size after every resize. The window is
+        // fitted from paneContentSize() either way.
+        if !fillsHeight { preferredContentSize = measuredSize }
+    }
+
+    /// For a fixed-size pane whose rows can collapse (General's helper detail line):
+    /// measures the content again after a row was shown or hidden and, when the pane
+    /// is the one on screen, fits the window to it, so no empty row is left behind and
+    /// nothing is clipped. The body is measured rather than the root view, whose
+    /// fitting size on screen would include the window's own frame.
+    func contentHeightChanged() {
+        guard isViewLoaded, !fillsHeight, let body, measuredSize.height > 0 else { return }
+        let h = body.fittingSize.height
+        guard abs(h - measuredBodyHeight) >= 0.5 else { return }
+        measuredSize.height = max(1, measuredSize.height + h - measuredBodyHeight)
+        measuredBodyHeight = h
         preferredContentSize = measuredSize
+        if let win = view.window as? SettingsWindow, view.superview != nil, !win.isFittingPane {
+            win.fit(contentSize: NSSize(width: win.contentLayoutRect.width, height: measuredSize.height),
+                    animate: win.isVisible) {}
+        }
     }
 
     /// The content size the window should take for this pane.
@@ -500,27 +534,7 @@ class SettingsPane: NSViewController {
     /// The "?" popover, shared by every help button in the window. A second click on the
     /// same button closes it.
     func showHelp(_ message: String, from sender: NSButton, store: inout NSPopover?) {
-        if let p = store, p.isShown { p.close(); return }
-        let text = NSTextField(wrappingLabelWithString: message)
-        text.isSelectable = false
-        text.translatesAutoresizingMaskIntoConstraints = false
-        text.preferredMaxLayoutWidth = 300
-        text.widthAnchor.constraint(equalToConstant: 300).isActive = true
-        let container = NSView()
-        container.addSubview(text)
-        NSLayoutConstraint.activate([
-            text.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
-            text.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
-            text.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
-            text.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12),
-        ])
-        let vc = NSViewController()
-        vc.view = container
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.contentViewController = vc
-        store = popover
-        popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
+        showHelpPopover(message, from: sender, store: &store)
     }
 
     func notifyAppDelegate() {
@@ -545,8 +559,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
     private var autoReconnect: NSButton!
     private var maxRetries: NSTextField!
     private var retryDelay: NSTextField!
-    private var openconnectField: NSTextField!
-    private var detectedLabel: NSTextField!
+    private(set) var openconnectField: NSTextField!
     private var activeProfilePopup: NSPopUpButton!
     private var profileIDsInPopup: [String] = []
     private var approvalLight: NSImageView!
@@ -556,13 +569,25 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
     private var helperInstallButton: NSButton!
     private var helperRemoveButton: NSButton!
     private var helperApprovalButton: NSButton!
-    private var helperHint: NSTextField!
-    private var helperRouteHint: NSTextField!
-    private var helperVersionHint: NSTextField!
+    /// The small line under Privileged helper: empty unless something needs doing.
+    private(set) var helperVersionHint: NSTextField!
+    /// Its grid row, collapsed while the line is empty.
+    private(set) var helperDetailRow: NSGridRow?
+    /// What the row last showed (showHelperDetail).
+    private(set) var helperDetail: HelperDetail?
     private var helperDivider: NSBox!
     private var backendPopup: NSPopUpButton!
+    /// The method's explanation and the route connects take now, behind a "?".
+    private(set) var methodHelp: NSButton!
+    private var methodPopover: NSPopover?
     private var helperTimer: Timer?
     private var loading = false
+    /// Set by reload(with:detected:): the pane then shows the given config and never
+    /// writes it.
+    private var isDetached = false
+    /// False until reload() has read the config. Unfilled, the checkboxes hold their
+    /// unchecked defaults, and writing them would switch every option off.
+    private var filled = false
 
     override func content() -> NSView {
         activeProfilePopup = NSPopUpButton()
@@ -599,8 +624,9 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         // "Automatic" is how macOS labels a field whose value it works out for
         // you; "blank = auto-detect" described the mechanism instead of the
         // result and read like a code comment.
+        // The binary found when the field is empty is its placeholder, so no line
+        // under the field is needed to say it (fill(from:detected:)).
         openconnectField.placeholderString = "Automatic"
-        detectedLabel = pathHint("Detected: —")
 
         // Two rows because there are two things the user has to get done, but they
         // are NOT independent gates — they are consecutive phases of one
@@ -643,17 +669,21 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         // Apple writes navigation paths with ">" (as in "choose Apple menu >
         // System Settings"), so follow that rather than inventing a glyph.
         helperApprovalButton.toolTip = "System Settings > General > Login Items & Extensions"
-        // Split in two on purpose. The explanation never changes, so it can wrap
-        // freely; only the short "Currently:" line varies with status, and it is
-        // held to one fixed-height line so a poll can't move the layout.
-        // Two lines reserved because the text differs per method, and an
-        // unconstrained wrapping label would change the pane's height when the
-        // method changed. Both variants are written to fit two lines at kHintWidth.
-        helperHint = hint(Self.daemonExplanation, fixedLines: 2)
-        helperRouteHint = hint("—", fixedLines: 1)
-        // fixedLines so the row keeps its height when there is nothing to say,
-        // otherwise the pane would grow and shrink as the version resolves.
+        // The method's explanation and the "Currently:" line sit behind a "?", as the
+        // public IP one does, so the pane stays a plain form. The tooltip follows the
+        // poll; the popover is composed when it opens.
+        methodHelp = NSButton(title: "", target: self, action: #selector(showMethodHelp))
+        methodHelp.bezelStyle = .helpButton
+        methodHelp.controlSize = .small
+        methodHelp.toolTip = Self.daemonExplanation
+        methodHelp.setAccessibilityLabel("About the privileged method")
+        methodHelp.translatesAutoresizingMaskIntoConstraints = false
+        // Under the Privileged helper row, a line saying what is required, what is
+        // installed and why it needs an update, or what the button will do
+        // (showHelperDetail()). Collapsed while all is well (the version is on the row),
+        // so no empty row is left under it; the window is refitted when it appears.
         helperVersionHint = hint("", fixedLines: 1)
+        helperVersionHint.lineBreakMode = .byTruncatingTail
         helperDivider = NSBox()
         helperDivider.boxType = .separator
         helperDivider.translatesAutoresizingMaskIntoConstraints = false
@@ -673,6 +703,11 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         updatesRow.orientation = .horizontal
         updatesRow.alignment = .centerY
         updatesRow.spacing = 8
+        // Centred, like the public IP row: the help button has no text baseline.
+        let methodRow = NSStackView(views: [backendPopup, methodHelp])
+        methodRow.orientation = .horizontal
+        methodRow.alignment = .centerY
+        methodRow.spacing = 4
 
         let rows: [[NSView]] = [
             // First row, where macOS apps conventionally put this. It sits above the
@@ -687,18 +722,14 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
             [formLabel("Auto-reconnect:"), autoReconnect],
             [formLabel("Max retries:"), hrow([maxRetries, label("Delay:"), retryDelay, label("seconds")])],
             [formLabel("openconnect binary:"), openconnectField],
-            [NSGridCell.emptyContentView, detectedLabel],
             // Everything above is app preference; everything below is system
             // integration. Padding alone was carrying that boundary too weakly.
             [helperDivider, NSGridCell.emptyContentView],
-            [formLabel("Method:"), backendPopup],
+            [formLabel("Method:"), methodRow],
             // Ordered to match how macOS actually works: installing is what
             // creates the Login Items entry, so it has to come first. The row
             // below is meaningless until this one is green.
             [formLabel("Privileged helper:"), installStatusRow],
-            // Version detail sits under its row in small grey type, the same way
-            // "Detected:" sits under the openconnect field. It is a supporting
-            // fact, not the status itself, so it shouldn't crowd the status text.
             [NSGridCell.emptyContentView, helperVersionHint],
             // Deliberately a fixed label rather than one that swaps between
             // "Background activity" and "Sudo rule" with the method. The grid sizes
@@ -707,8 +738,6 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
             // jitter that the hint widths were pinned to avoid. What differs
             // between methods is said in the status text instead.
             [formLabel("Authorization:"), authStatusRow],
-            [NSGridCell.emptyContentView, helperHint],
-            [NSGridCell.emptyContentView, helperRouteHint],
         ]
         let grid = form(rows)
 
@@ -723,7 +752,6 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
             else { return nil }
             return grid.row(at: i)
         }
-        row(detectedLabel)?.topPadding = -4
         // Merged across both columns and stretched, so the rule spans the pane.
         // Doing it inside this grid rather than splitting into two grids is what
         // keeps the label column aligned: a second grid would measure its own
@@ -733,12 +761,12 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
             dividerRow.cell(at: 0).xPlacement = .fill
             dividerRow.topPadding = 16
         }
-        row(backendPopup)?.topPadding = 14         // Method
+        row(methodRow)?.topPadding = 14            // Method
         row(installStatusRow)?.topPadding = 8      // Privileged helper
-        row(helperVersionHint)?.topPadding = -4    // version detail, hugging the row above
+        row(helperVersionHint)?.topPadding = -4    // its detail, hugging the row above
+        helperDetailRow = row(helperVersionHint)
+        helperDetailRow?.isHidden = true           // until showHelperDetail() has a line
         row(authStatusRow)?.topPadding = 6         // Authorization
-        row(helperHint)?.topPadding = 8            // explanation
-        row(helperRouteHint)?.topPadding = 2       // current transport
         return column([grid], spacing: 14)
     }
 
@@ -783,11 +811,22 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
     static let publicIPExplanation =
         "Asks Cloudflare (1.1.1.1) after each connect and disconnect, "
         + "and when the menu opens if the last check is over a minute old. "
-        + "With split routing, bypassed destinations may see a different address. "
+        + "With split routing it asks twice, once over your network and once through the VPN, "
+        + "and shows both addresses. "
         + "Turned off, the app makes no requests."
 
     @objc private func showPublicIPHelp(_ sender: NSButton) {
         showHelp(Self.publicIPExplanation, from: sender, store: &publicIPPopover)
+    }
+
+    /// The selected method's explanation and the route connects take now.
+    private func methodHelpText() -> String {
+        (selectedBackend == .rootHelper ? Self.helperExplanation : Self.daemonExplanation)
+            + "\n\n" + Self.currentPrivilegedRoute().currentlyLine
+    }
+
+    @objc private func showMethodHelp(_ sender: NSButton) {
+        showHelp(methodHelpText(), from: sender, store: &methodPopover)
     }
 
     /// Which backend the UI is operating on.
@@ -864,53 +903,28 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         helperTimer = nil
     }
 
-    /// The version line, in one shape for every state: what this build demands,
-    /// and what is actually installed.
-    ///
-    /// Composed rather than written out per state. Six bespoke sentences made the
-    /// reader re-parse the line each time it changed, and left it blank when
-    /// nothing was installed — which reads like something failed to load. A fixed
-    /// "required X · installed Y" always has the two numbers in the same place,
-    /// and a test override simply annotates the number it actually affects.
-    private func versionDetail(_ status: SMAppService.Status,
-                               _ compat: PrivilegedClient.Compatibility?) -> String {
-        let client = PrivilegedClient.shared
-        // Prefer the figure the comparison actually used. Asking the client again
-        // would normally give the same answer, but deriving it separately lets the
-        // two halves of this line disagree — "required v1 · installed v1" next to
-        // an "Update required" light.
-        let requiredVersion: Int
-        if case .outdated(_, let expected) = compat { requiredVersion = expected }
-        else { requiredVersion = client.expectedProtocolVersion }
-
-        var required = "v\(requiredVersion)"
-        if client.expectedVersionIsOverridden { required += " (test override)" }
-
-        let installed: String
+    /// The daemon's state for HelperDetail, from SMAppService's status and the
+    /// version probe.
+    static func daemonDetailState(_ status: SMAppService.Status,
+                                  _ compat: PrivilegedClient.Compatibility?) -> HelperDetail.Daemon {
         switch status {
-        case .notRegistered:
-            installed = "none"
-        case .notFound:
-            // Kept short: with an override appended, the longer phrasing overran
-            // the single fixed-height line and truncated.
-            installed = "none (unsigned build)"
-        case .requiresApproval:
-            // Reading the version means reaching the daemon, which macOS will not
-            // allow until the background item is approved.
-            installed = "unknown until approved"
+        case .notRegistered:    return .notInstalled
+        case .notFound:         return .unavailable
+        case .requiresApproval: return .waitingForApproval
         default:
-            switch compat {
-            case .current(let v), .outdated(let v, _): installed = "v\(v)"
-            case .unreachable:                         installed = "no reply from daemon"
-            case nil:                                  installed = "unknown"
+            switch compat ?? .unreachable {
+            case .current(let v): return .current(version: v)
+            // The number is high enough but the running daemon is another build
+            // (runningDaemonIsBundledBuild), or the line would read v4 · v4 next to
+            // "Update required" with no reason.
+            case .outdated(let v, let expected): return v >= expected ? .olderBuild(installed: v) : .olderVersion(installed: v)
+            case .unreachable:    return .notResponding
             }
         }
-        return "Protocol: required \(required) · installed \(installed)"
     }
 
     /// Rows for the SMAppService daemon backend.
     private func refreshDaemonRows() {
-        helperHint.stringValue = Self.daemonExplanation
         let client = PrivilegedClient.shared
         // effectiveStatus, not status: a never-registered identifier reports .notFound,
         // which the default branch below explains as "unavailable in this build" and
@@ -921,6 +935,20 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         // switch below and the version line need the answer.
         let compat: PrivilegedClient.Compatibility? =
             (status == .enabled) ? client.daemonCompatibility() : nil
+        // The version the comparison actually used, so the two halves of the line
+        // can't disagree ("required v1 · installed v1" next to "Update required").
+        let required: Int
+        if case .outdated(_, let expected) = compat { required = expected }
+        else { required = client.expectedProtocolVersion }
+        applyDaemonRows(status: status, compat: compat,
+                        filesStale: status == .enabled && !PrivilegedInstaller.supportFilesMatchBundle(),
+                        required: required, overridden: client.expectedVersionIsOverridden)
+    }
+
+    /// The daemon rows for a given state. Split from refreshDaemonRows() so a harness
+    /// can show each state without reaching the real daemon.
+    func applyDaemonRows(status: SMAppService.Status, compat: PrivilegedClient.Compatibility?,
+                         filesStale: Bool, required: Int, overridden: Bool) {
 
         // Step 1 (installLight)  — is the daemon installed, and can this build talk to it?
         // Step 2 (approvalLight) — has macOS been told to allow it to run?
@@ -983,9 +1011,8 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
                 // disabled there is no way to reach it — which is exactly how a
                 // stale route-wrapper.sh kept running with no way to replace it
                 // short of switching methods and reinstalling.
-                let stale = !PrivilegedInstaller.supportFilesMatchBundle()
-                helperInstallButton.title = stale ? "Update" : "Install"
-                helperInstallButton.isEnabled = stale
+                helperInstallButton.title = filesStale ? "Update" : "Install"
+                helperInstallButton.isEnabled = filesStale
 
                 set(approvalLight, .systemGreen)
                 approvalText.stringValue = "Allowed and running"
@@ -1035,14 +1062,8 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         // Drift in the support files is reported here too, because it is the reason
         // the button above became actionable and the protocol line alone wouldn't
         // explain why an otherwise healthy daemon has an Update offered.
-        let filesStale = status == .enabled && !PrivilegedInstaller.supportFilesMatchBundle()
-        helperVersionHint.stringValue = versionDetail(status, compat)
-            + (filesStale ? " · support files differ from this build" : "")
-        // Orange for an override (an artificial state that silently forces the sudo
-        // fallback) or for drift (something is running that isn't what shipped).
-        helperVersionHint.textColor =
-            (client.expectedVersionIsOverridden || filesStale) ? .systemOrange : .secondaryLabelColor
-
+        showHelperDetail(.daemon(Self.daemonDetailState(status, compat), required: required,
+                                 overridden: overridden, filesStale: filesStale))
     }
 
     /// Rows for the sudo root-helper backend.
@@ -1053,7 +1074,6 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
     /// version`, which proves the file, the grant and the version together — the
     /// separate file checks only exist to explain *which* half is missing.
     private func refreshRootHelperRows() {
-        helperHint.stringValue = Self.helperExplanation
         // Deliberately the one place this button stays hidden. In the daemon rows it is
         // always shown, because macOS can flip a background item off without telling
         // the app. This backend has no background item at all — its authorisation is a
@@ -1073,8 +1093,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
             set(approvalLight, .tertiaryLabelColor)
             approvalText.stringValue = "Unavailable"
             approvalText.textColor = .secondaryLabelColor
-            helperVersionHint.stringValue = "This build has no bundled support files. Rebuild with build-app.sh."
-            helperVersionHint.textColor = .secondaryLabelColor
+            showHelperDetail(.rootHelper(.unavailable))
             return
         }
 
@@ -1092,10 +1111,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
             set(approvalLight, .systemGreen)
             approvalText.stringValue = "Passwordless sudo rule active"
             approvalText.textColor = .labelColor
-            helperVersionHint.stringValue = stale
-                ? "Support files differ from this build — update to apply them."
-                : "Support files match this build."
-            helperVersionHint.textColor = stale ? .systemOrange : .secondaryLabelColor
+            showHelperDetail(.rootHelper(.usable(filesStale: stale)))
             return
         }
 
@@ -1113,9 +1129,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
                 ? "Sudo rule present but not working"
                 : "No sudo rule — password needed"
             approvalText.textColor = .labelColor
-            helperVersionHint.stringValue = st.sudoersPresent
-                ? "The rule exists but `sudo -n` was refused. Repair reinstalls it."
-                : "Repair adds a rule allowing only this helper, without a password."
+            showHelperDetail(.rootHelper(st.sudoersPresent ? .ruleNotWorking : .noRule))
         } else {
             set(installLight, .tertiaryLabelColor)
             installText.stringValue = "Not installed"
@@ -1127,9 +1141,34 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
             set(approvalLight, .tertiaryLabelColor)
             approvalText.stringValue = "Awaiting installation"
             approvalText.textColor = .secondaryLabelColor
-            helperVersionHint.stringValue = "Installing asks for your password once, then never again."
+            showHelperDetail(.rootHelper(.notInstalled))
         }
-        helperVersionHint.textColor = .secondaryLabelColor
+    }
+
+    /// What the Privileged helper row says beside and under its status word: the
+    /// version on the row when all is well, the small line under it when something
+    /// needs doing, and the whole detail as the tooltip either way. Call after the
+    /// row's word is set.
+    func showHelperDetail(_ d: HelperDetail) {
+        helperDetail = d
+        helperVersionHint.stringValue = d.line ?? ""
+        helperVersionHint.textColor = d.isWarning ? .systemOrange : .secondaryLabelColor
+        helperVersionHint.toolTip = d.line
+        let collapse = (d.line ?? "").isEmpty
+        if let r = helperDetailRow, r.isHidden != collapse {
+            r.isHidden = collapse
+            contentHeightChanged()
+        }
+        if let v = d.version {
+            let word = installText.stringValue
+            let s = NSMutableAttributedString(string: word, attributes: [
+                .font: installText.font ?? .systemFont(ofSize: 13), .foregroundColor: installText.textColor ?? .labelColor])
+            s.append(NSAttributedString(string: "  " + v, attributes: [
+                .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]))
+            installText.attributedStringValue = s
+        }
+        for v: NSView in [installLight, installText] { v.toolTip = d.tooltip }
+        installText.setAccessibilityHelp(d.tooltip)
     }
 
     private func refreshHelperStatus() {
@@ -1148,7 +1187,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
 
         // Say which privileged path connects will actually take, so the effect of
         // installing (or not) is visible rather than implied.
-        helperRouteHint.stringValue = Self.currentPrivilegedRoute().currentlyLine
+        methodHelp.toolTip = methodHelpText()
     }
 
     @objc private func installHelper() {
@@ -1348,8 +1387,9 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
     }
 
     @objc private func configDidChange() {
-        guard isViewLoaded else { return }
-        reloadProfileList()
+        // A detached pane (a harness) never reads the config.
+        guard isViewLoaded, !isDetached else { return }
+        reloadProfileList(from: ConfigStore.shared.config)
         // The menu bar can now toggle this too, so the checkbox has to follow or
         // the two would disagree while the window is open. Checkboxes only: text
         // fields are deliberately left alone, since reloading one would discard
@@ -1365,8 +1405,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
 
     /// Rebuild only the profile popup, so a change elsewhere can't stomp on a
     /// field the user is currently editing.
-    private func reloadProfileList() {
-        let c = ConfigStore.shared.config
+    private func reloadProfileList(from c: AppConfig) {
         loading = true
         activeProfilePopup.removeAllItems()
         profileIDsInPopup = []
@@ -1414,24 +1453,46 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
 
     func reload() {
         loadViewIfNeeded()
-        loading = true
+        isDetached = false
         let c = ConfigStore.shared.config
+        fill(from: c, detected: VPNRunner.shared.openconnectPath())
+        filled = true
+    }
+
+    /// Test-only: show `config` instead of the saved one. Never reads or writes
+    /// ConfigStore.shared; apply() and configDidChange() do nothing afterwards. The
+    /// helper rows still poll the real installation, as they do in the app.
+    func reload(with config: AppConfig, detected: String) {
+        loadViewIfNeeded()
+        isDetached = true
+        fill(from: config, detected: detected)
+    }
+
+    private func fill(from c: AppConfig, detected: String) {
+        loading = true
         showName.state = c.general.menubar.showEndpointName ? .on : .off
         showPublicIP.state = c.general.menubar.showPublicIP ? .on : .off
         autoReconnect.state = c.general.autoReconnect.enabled ? .on : .off
         maxRetries.stringValue = String(c.general.autoReconnect.maxRetries)
         retryDelay.stringValue = String(c.general.autoReconnect.retryDelaySeconds)
         openconnectField.stringValue = c.general.openconnectPath
-        detectedLabel.stringValue = "Detected: \(VPNRunner.shared.openconnectPath())"
+        showDetected(detected)
         loading = false
-        reloadProfileList()
+        reloadProfileList(from: c)
         reloadUpdateSettings()
         startHelperPolling()
     }
 
+    /// The binary found when the field is empty, as its placeholder and tooltip.
+    private func showDetected(_ detected: String) {
+        openconnectField.placeholderString = detected.isEmpty ? "Automatic" : "Automatic: \(detected)"
+        openconnectField.toolTip = "Leave empty to use the one found automatically"
+            + (detected.isEmpty ? "." : ": \(detected).")
+    }
+
     /// Modeless: any control change writes through immediately.
     @objc private func apply() {
-        guard !loading else { return }
+        guard !loading, !isDetached, filled else { return }
         ConfigStore.shared.update { c in
             c.general.menubar.showEndpointName = (showName.state == .on)
             c.general.menubar.showPublicIP = (showPublicIP.state == .on)
@@ -1442,7 +1503,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
             let sel = activeProfilePopup.indexOfSelectedItem
             if sel >= 0 && sel < profileIDsInPopup.count { c.activeProfileID = profileIDsInPopup[sel] }
         }
-        detectedLabel.stringValue = "Detected: \(VPNRunner.shared.openconnectPath())"
+        showDetected(VPNRunner.shared.openconnectPath())
         notifyAppDelegate()
     }
 
@@ -1471,11 +1532,58 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
     private var exceptionButtons: [NSControl] = []
     private var protocolPopup: NSPopUpButton!
     private var authgroupField: NSTextField!
-    private var authgroupHint: NSTextField!
     private var csdCheck: NSButton!
-    private var lanAutoCheck: NSButton!
-    private var exceptionTable: NSTableView!
-    private var endpointTable: NSTableView!
+    private(set) var lanAutoCheck: NSButton!
+    private(set) var exceptionTable: NSTableView!
+    private(set) var endpointTable: NSTableView!
+    private var excludeRadio: NSButton!
+    private var includeRadio: NSButton!
+    /// The Split tunnel line's notice (RoutingStatus.splitLineBadge): an icon and a
+    /// short title at the line's right, the reason in its tooltip; hidden when there
+    /// is nothing to say.
+    private(set) var reconnectBadge: NSButton!
+    private(set) var modeHelp: NSButton!
+    private(set) var lanHelp: NSButton!
+    private(set) var listHelp: NSButton!
+    private var helpPopover: NSPopover?
+    private(set) var listLabel: NSTextField!
+    /// One per entry of the list, computed in updateRoutingTexts().
+    private(set) var statuses: [EntryStatus] = []
+    /// Entries removed while connected whose live update hasn't finished, every
+    /// profile's. Shown as Removing… rows (RoutingStatus.removalPhase).
+    private(set) var removals: [PendingRemoval] = []
+    /// What each row of the list shows: an entry of the list, or a pending removal.
+    enum ListRow: Equatable { case entry(Int), removal(Int) }
+    /// Rebuilt by rebuildRows() before the list is reloaded.
+    private(set) var rows: [ListRow] = []
+    /// Each shown removal's phase, by its index in `removals`.
+    private(set) var removalPhases: [Int: RemovalPhase] = [:]
+    /// The Proxy tab: the Local VPN proxy's switch, status, rules and examples.
+    private(set) var proxyTab: ProxyTab!
+
+    // Seams for the screenshot harness, which must not depend on what is installed
+    // or running on the machine it happens to run on. The app never changes them.
+    var splitSupportCurrent: () -> Bool = { PrivilegedInstaller.splitTunnelSupportCurrent() }
+    var resolverDir = "/etc/resolver"
+    var sessionDir = "/var/run/anyway-connect"
+    var sessionOwner: uid_t = 0
+    var localProxy: () -> LocalVPNProxy? = { (NSApp.delegate as? AppDelegate)?.localProxy }
+    /// The live-update view and the session's files for a profile, as the per-entry
+    /// statuses read them.
+    var routingStatus: (String) -> (live: MCPLiveStatus.Outcome, inputs: RoutingLiveInputs?) = { id in
+        let d = NSApp.delegate as? AppDelegate
+        return (d?.routingStatusView(profileID: id) ?? ProfilesPane.notConnected, d?.routingInputs)
+    }
+    static let notConnected = MCPLiveStatus.Outcome(seq: 0, state: .notConnected, message: "",
+                                                    willRetry: false, profileID: nil)
+    /// The app's saved-change count, which a removal waits to see evaluated.
+    var liveChangeSeq: () -> Int = { (NSApp.delegate as? AppDelegate)?.liveLog.changeSeq ?? 0 }
+    /// Set by reload(with:activeID:): the pane then edits only its working copy and
+    /// never writes the config.
+    private var isDetached = false
+    /// False until reload() has read the config. Before that the working copy is
+    /// empty, and persisting it would wipe every saved profile.
+    private var filled = false
 
     private let protocols = ["anyconnect", "nc", "gp", "pulse", "f5", "fortinet", "array"]
 
@@ -1492,23 +1600,32 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
     private var currentIndex = 0
     private var loading = false
 
+    // The lists take the window's extra height, so the pane is pinned top and
+    // bottom, and the window never gets shorter than the pane's natural size.
+    override var fillsHeight: Bool { true }
+    override var minimumContentHeight: CGFloat? { paneContentSize().height }
+
     override func content() -> NSView {
         let sidebar = buildSidebar()
         let detail = buildDetail()
+        sidebar.translatesAutoresizingMaskIntoConstraints = false
+        detail.translatesAutoresizingMaskIntoConstraints = false
 
-        let split = NSStackView(views: [sidebar, detail])
-        split.orientation = .horizontal
-        split.alignment = .top
-        split.spacing = 16
-        split.distribution = .fill
-        split.translatesAutoresizingMaskIntoConstraints = false
-
-        let eq = sidebar.heightAnchor.constraint(equalTo: detail.heightAnchor)
-        eq.priority = .defaultHigh
-        eq.isActive = true
-
-        let body = column([split], spacing: 16)
-        split.widthAnchor.constraint(equalTo: body.widthAnchor).isActive = true
+        // Explicit constraints rather than a stack view: both sides follow the pane's
+        // height, which a stack's gravity areas would leave as dead space.
+        let body = NSView()
+        body.translatesAutoresizingMaskIntoConstraints = false
+        body.addSubview(sidebar)
+        body.addSubview(detail)
+        NSLayoutConstraint.activate([
+            sidebar.topAnchor.constraint(equalTo: body.topAnchor),
+            sidebar.bottomAnchor.constraint(equalTo: body.bottomAnchor),
+            sidebar.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+            detail.topAnchor.constraint(equalTo: body.topAnchor),
+            detail.bottomAnchor.constraint(equalTo: body.bottomAnchor),
+            detail.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 16),
+            detail.trailingAnchor.constraint(equalTo: body.trailingAnchor),
+        ])
         return body
     }
 
@@ -1520,8 +1637,11 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
     /// breaks the loop. `applyFocus` is re-run when the inner tab changes.
     override var focusChain: [NSView] {
         let candidates: [NSView] = [profileTable, protocolPopup, authgroupField,
-                                    csdCheck, lanAutoCheck, exceptionTable, endpointTable]
-        return candidates.filter { $0 === profileTable || $0.window != nil }
+                                    csdCheck, excludeRadio, includeRadio, modeHelp, reconnectBadge,
+                                    lanAutoCheck, lanHelp, exceptionTable, listHelp,
+                                    proxyTab.enableCheck, proxyTab.portField, proxyTab.ruleTable,
+                                    proxyTab.examplesButton, endpointTable]
+        return candidates.filter { $0 === profileTable || ($0.window != nil && !$0.isHidden) }
     }
 
     func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
@@ -1562,21 +1682,26 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
         buttons.spacing = 6
         buttons.translatesAutoresizingMaskIntoConstraints = false
 
-        let stack = NSStackView(views: [scroll, buttons])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 6
+        // The list runs down to the buttons, which sit at the pane's foot.
+        buttons.setHuggingPriority(.defaultHigh, for: .vertical)
+        let stack = NSView()
         stack.translatesAutoresizingMaskIntoConstraints = false
-
+        stack.addSubview(scroll)
+        stack.addSubview(buttons)
         NSLayoutConstraint.activate([
             stack.widthAnchor.constraint(equalToConstant: sidebarWidth),
-            scroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            scroll.topAnchor.constraint(equalTo: stack.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: stack.trailingAnchor),
             scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 200),
+            buttons.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 6),
+            buttons.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
+            buttons.bottomAnchor.constraint(equalTo: stack.bottomAnchor),
         ])
         return stack
     }
 
-    /// The detail side, split across two inner tabs.
+    /// The detail side, split across three inner tabs: Gateway, Routing and Proxy.
     ///
     /// Stacked in one column this form ran to roughly 500pt, which made the
     /// window taller than the content deserved. Terminal's Profiles pane does
@@ -1598,11 +1723,11 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
         // value is typed or chosen through the sheet, and the field just holds it.
         authgroupField = field(width: 180, id: "authgroup", delegate: self)
         authgroupField.placeholderString = "None"
-        authgroupHint = hint("Default for this profile's endpoints. An endpoint can override it.",
-                             width: kHintWidth, fixedLines: 1)
+        authgroupField.toolTip = "Default for this profile's endpoints. An endpoint can override it."
 
         csdCheck = check("Handle posture (CSD) checks", #selector(applyProfile))
-        lanAutoCheck = check("My local network", #selector(applyProfile))
+        // What the box keeps direct differs by mode; its "?" says how.
+        lanAutoCheck = check("Always direct", #selector(applyProfile))
         let fetchButton = button("Choose…", #selector(fetchGroups), small: true)
         fetchButton.toolTip = "Ask a gateway which auth groups it advertises"
 
@@ -1612,44 +1737,140 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
         let gatewayForm = form([
             [formLabel("Protocol:"), protocolPopup],
             [formLabel("Auth group:"), hrow([authgroupField, fetchButton])],
-            [NSGridCell.emptyContentView, authgroupHint],
             [formLabel("Posture:"), csdCheck],
-            [formLabel("Endpoints:"), buildEndpoints()],
         ])
-        gatewayForm.row(at: 1).bottomPadding = -4
-        gatewayForm.row(at: 4).yPlacement = .top
+        let gatewayTab = tabContent(top: gatewayForm, listLabel: formLabel("Endpoints:"),
+                                    list: buildEndpoints(), bottom: nil)
 
-        // One concept, two controls. "LAN access" and "Exceptions" read as
-        // unrelated settings, and "Exceptions" never said what they were exceptions
-        // to — but both do the same thing: keep traffic off the tunnel. Naming the
-        // shared idea, and making the second row "Also bypass", says how they relate.
-        let routingForm = form([
-            [formLabel("Bypass VPN:"), lanAutoCheck],
-            [NSGridCell.emptyContentView,
-             hint("Keeps other devices on your subnet reachable while connected.")],
-            [formLabel("Also bypass:"), buildExceptions()],
+        // The mode decides what the list means, so it leads. Explanations sit behind
+        // "?" buttons and in tooltips rather than as lines under the controls, so the
+        // tab is a plain form and nothing moves when the mode changes.
+        //
+        // The radios share their own stack (one superview, one action), which is
+        // what makes AppKit treat them as one group.
+        excludeRadio = NSButton(radioButtonWithTitle: "Exclude", target: self, action: #selector(applyProfile))
+        includeRadio = NSButton(radioButtonWithTitle: "Include", target: self, action: #selector(applyProfile))
+        // Why the list isn't what the connected VPN has, or can't be: shown only when
+        // there is something to say, a short title beside the icon and the reason on
+        // hover and on click. The connection itself is in the Status window, from the
+        // menu.
+        reconnectBadge = NSButton(title: "", target: self, action: #selector(showRoutingHelp(_:)))
+        reconnectBadge.isBordered = false
+        reconnectBadge.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill",
+                                       accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(paletteColors: [.systemOrange]))
+        reconnectBadge.imagePosition = .imageLeading
+        reconnectBadge.imageHugsTitle = true
+        reconnectBadge.controlSize = .small
+        reconnectBadge.isHidden = true
+        reconnectBadge.translatesAutoresizingMaskIntoConstraints = false
+        modeHelp = helpButton("About the split tunnel modes")
+        modeHelp.toolTip = Self.modeHelpText
+        // The "?" shares one inner stack with the radios, and both stacks hug: left to
+        // stretch, the radios' stack took the row's slack and pushed the "?" over to
+        // the badge.
+        let radios = hrow([excludeRadio, includeRadio], spacing: 16)
+        radios.setHuggingPriority(.defaultHigh, for: .horizontal)
+        let modeLeading = NSStackView(views: [radios, modeHelp])
+        modeLeading.orientation = .horizontal
+        modeLeading.alignment = .centerY
+        modeLeading.spacing = 4
+        modeLeading.setCustomSpacing(8, after: radios)
+        modeLeading.setHuggingPriority(.defaultHigh, for: .horizontal)
+        let modeRow = NSStackView()
+        modeRow.orientation = .horizontal
+        modeRow.alignment = .centerY
+        modeRow.setViews([modeLeading], in: .leading)
+        modeRow.setViews([reconnectBadge], in: .trailing)
+        modeRow.translatesAutoresizingMaskIntoConstraints = false
+        modeRow.widthAnchor.constraint(equalToConstant: routingWidth).isActive = true
+
+        // One per-profile setting in both modes (LANAccess.autoAddLocalSubnet), which
+        // the wrapper applies in both, so it stays visible in both.
+        lanHelp = helpButton("About Always direct")
+        let lanRow = NSStackView(views: [lanAutoCheck, lanHelp])
+        lanRow.orientation = .horizontal
+        lanRow.alignment = .centerY
+        lanRow.spacing = 4
+
+        // Pinned to the wider of its two texts, so switching the mode can't move
+        // the list.
+        listLabel = formLabel(Self.routingText(.exclude).listLabel)
+        let labelWidth = [SplitMode.exclude, .include].map { m -> CGFloat in
+            listLabel.stringValue = Self.routingText(m).listLabel
+            return listLabel.fittingSize.width
+        }.max() ?? 0
+        listLabel.widthAnchor.constraint(equalToConstant: ceil(labelWidth)).isActive = true
+        listLabel.stringValue = Self.routingText(.exclude).listLabel
+
+        let routingTop = form([
+            [formLabel("Split tunnel:"), modeRow],
+            [formLabel("Local network:"), lanRow],
         ])
-        routingForm.row(at: 1).topPadding = -4
-        routingForm.row(at: 2).topPadding = 10
-        routingForm.row(at: 2).yPlacement = .top
+        let routingTab = tabContent(top: routingTop, listLabel: listLabel,
+                                    list: buildExceptions(), bottom: nil)
 
-        detailControls = [protocolPopup, authgroupField, fetchButton,
-                          csdCheck, lanAutoCheck, endpointTable, exceptionTable]
-            + endpointButtons + exceptionButtons
+        // The Local VPN proxy has its own tab and its own rules: what it does is the
+        // same in both modes, so it isn't part of the Routing tab's wording. Each edit
+        // is saved at once, and new connections follow it (AppDelegate.syncProxy).
+        let pt = ProxyTab()
+        pt.proxy = { [weak self] in self?.localProxy() }
+        pt.session = { [weak self] in (self?.sessionDir ?? "/var/run/anyway-connect", self?.sessionOwner ?? 0) }
+        pt.onChange = { [weak self] s in
+            guard let self, !self.loading, self.hasSelection else { return }
+            self.working[self.currentIndex].lanAccess.localProxy = s
+            self.persist()
+        }
+        proxyTab = pt
+        // "Local proxy:" is the row's label, so the box says only what it does.
+        let enableRow = hrow([pt.enableCheck, pt.portField, pt.helpButton])
+        enableRow.setCustomSpacing(2, after: pt.enableCheck)
+        // As AI Assistants' Status row: the dot and word, then Show Config… at the right,
+        // level with the rule list's right edge.
+        let proxyStatusSpacer = NSView()
+        proxyStatusSpacer.translatesAutoresizingMaskIntoConstraints = false
+        proxyStatusSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        let statusRow = hrow([pt.statusLight, pt.statusLabel, proxyStatusSpacer, pt.examplesButton], spacing: 6)
+        statusRow.alignment = .centerY
+        statusRow.translatesAutoresizingMaskIntoConstraints = false
+        let proxyTop = form([
+            [formLabel("Local proxy:"), enableRow],
+            [formLabel("Status:"), statusRow],
+        ])
+        let proxyTabView = tabContent(top: proxyTop, listLabel: formLabel("Rules:"),
+                                      list: listStack(pt.ruleList, pt.ruleButtons,
+                                                      natural: proxyListHeight, minimum: proxyListHeight),
+                                      bottom: nil)
+        statusRow.trailingAnchor.constraint(equalTo: pt.ruleList.trailingAnchor).isActive = true
+
+        let routingControls: [NSControl] = [excludeRadio, includeRadio, reconnectBadge, modeHelp, lanHelp,
+                                            listHelp]
+        let gatewayControls: [NSControl] = [protocolPopup, authgroupField, fetchButton,
+                                            csdCheck, lanAutoCheck, endpointTable, exceptionTable]
+        detailControls = gatewayControls + routingControls + pt.controls + endpointButtons + exceptionButtons
 
         let tabs = NSTabView()
         tabs.translatesAutoresizingMaskIntoConstraints = false
         tabs.delegate = self
-        tabs.addTabViewItem(innerTab("Gateway", gatewayForm))
-        tabs.addTabViewItem(innerTab("Routing", routingForm))
+        tabs.addTabViewItem(innerTab("Gateway", gatewayTab))
+        tabs.addTabViewItem(innerTab("Routing", routingTab))
+        tabs.addTabViewItem(innerTab("Proxy", proxyTabView))
 
         // An NSTabView reports nothing useful about its own size, so measure the
-        // larger tab and add the chrome the tab strip actually takes.
-        gatewayForm.layoutSubtreeIfNeeded()
-        routingForm.layoutSubtreeIfNeeded()
-        let g = gatewayForm.fittingSize, r = routingForm.fittingSize
-        let contentW = max(g.width, r.width) + innerTabInset * 2
-        let contentH = max(g.height, r.height) + innerTabInset * 2
+        // largest tab and add the chrome the tab strip actually takes. Each tab holds
+        // one list, which may shrink from its natural to its minimum height.
+        // Each with how far its list may shrink below natural.
+        let measured: [(NSView, CGFloat)] = [(gatewayTab, listNaturalHeight - listMinimumHeight),
+                                             (routingTab, listNaturalHeight - listMinimumHeight),
+                                             (proxyTabView, 0)]
+        let sizes = measured.map { t, slack -> (size: NSSize, slack: CGFloat) in
+            t.layoutSubtreeIfNeeded()
+            return (t.fittingSize, slack)
+        }
+        let contentW = (sizes.map(\.size.width).max() ?? 0) + innerTabInset * 2
+        let contentH = (sizes.map(\.size.height).max() ?? 0) + innerTabInset * 2
+        // The tallest tab once every list is at its minimum.
+        let minContentH = (sizes.map { $0.size.height - $0.slack }.max() ?? 0) + innerTabInset * 2
 
         tabs.frame = NSRect(x: 0, y: 0, width: contentW + 40, height: contentH + 60)
         tabs.layoutSubtreeIfNeeded()
@@ -1658,9 +1879,14 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
         // Fall back to measured-by-hand chrome if contentRect isn't resolved yet.
         if chromeW <= 0 || chromeW > 60 { chromeW = 14 }
         if chromeH <= 0 || chromeH > 90 { chromeH = 40 }
+        // Natural at low priority, so the pane opens at this height and a taller
+        // window gives the lists the difference; never shorter than the minimum.
+        let naturalH = tabs.heightAnchor.constraint(equalToConstant: (contentH + chromeH).rounded(.up))
+        naturalH.priority = .defaultLow
         NSLayoutConstraint.activate([
             tabs.widthAnchor.constraint(equalToConstant: (contentW + chromeW).rounded(.up)),
-            tabs.heightAnchor.constraint(equalToConstant: (contentH + chromeH).rounded(.up)),
+            tabs.heightAnchor.constraint(greaterThanOrEqualToConstant: (minContentH + chromeH).rounded(.up)),
+            naturalH,
         ])
         innerTabs = tabs
 
@@ -1716,22 +1942,227 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
 
     private let innerTabInset: CGFloat = 14
 
+    /// The Routing tab's content column: the list's width, which the mode row
+    /// shares so the column has one right edge.
+    private let routingWidth: CGFloat = 520
+
+    /// Each list's height: natural when the window is at the pane's size, and the
+    /// floor the inner tabs are measured against.
+    private let listNaturalHeight: CGFloat = 150
+    private let listMinimumHeight: CGFloat = 96
+    /// The Proxy tab's rule list, Default row included, natural and minimum: the
+    /// header, five whole rules and Default. The pane opens at its minimum height, so
+    /// this is what the default window shows.
+    private let proxyListHeight: CGFloat = 180
+
+    /// The Routing tab's wording for one mode.
+    struct RoutingText {
+        let mode: String
+        let listLabel: String
+        let addTooltip: String
+        let caveat: String
+    }
+
+    static func routingText(_ m: SplitMode) -> RoutingText {
+        switch m {
+        case .exclude:
+            return RoutingText(
+                mode: "Everything goes through the VPN except what you list below.",
+                listLabel: "Exclude:",
+                addTooltip: "Add to the Exclude list",
+                caveat: "Domains are routed as they are looked up while connected. "
+                    + "Host names are also looked up once at connect time.")
+        case .include:
+            return RoutingText(
+                mode: "Only what you list below goes through the VPN. "
+                    + "Everything else uses your normal connection.",
+                listLabel: "Include:",
+                addTooltip: "Add to the Include list",
+                caveat: "Domains are looked up through the VPN's DNS and routed as they resolve. "
+                    + "To reach internal names, list their domain.")
+        }
+    }
+
+    /// The Split tunnel line's "?": both modes, so the choice can be made from it.
+    static let modeHelpText = "Exclude: " + routingText(.exclude).mode
+        + "\n\nInclude: " + routingText(.include).mode
+        + "\n\nApps that use the Local VPN proxy follow the Proxy tab's rules instead."
+
+    /// The Local network line's "?" for the selected mode.
+    static func lanHelpText(_ m: SplitMode) -> String {
+        switch m {
+        case .exclude:
+            return "Keeps devices on your own subnet, such as printers and file servers, "
+                + "reachable directly while connected. Applies at the next connect."
+        case .include:
+            return "Your subnet already goes direct in Include mode. This matters only when an "
+                + "Include entry covers it, such as 10.0.0.0/8 covering 10.0.1.0/24: the route "
+                + "owner then keeps the subnet's on-link route, so it stays direct. An entry "
+                + "inside your subnet still goes through the VPN. Applies at the next connect."
+        }
+    }
+
+    static let entrySyntaxText = "An IPv4 address, an IPv4 network such as 10.0.0.0/8, "
+        + "or a domain: corp.example covers its subdomains."
+
+    /// The list's "?": what an entry may be, and how the mode treats domains.
+    static func listHelpText(_ m: SplitMode) -> String {
+        entrySyntaxText + "\n\n" + routingText(m).caveat
+    }
+
+    static let favouriteText = "★ marks a favourite, shown at the top of the menu"
+
+    /// A "?" whose popover is its tooltip (showRoutingHelp).
+    private func helpButton(_ accessibility: String) -> NSButton {
+        let b = NSButton(title: "", target: self, action: #selector(showRoutingHelp(_:)))
+        b.bezelStyle = .helpButton
+        b.controlSize = .small
+        b.setAccessibilityLabel(accessibility)
+        b.translatesAutoresizingMaskIntoConstraints = false
+        return b
+    }
+
+    private var helpPopovers: [ObjectIdentifier: NSPopover] = [:]
+
+    /// Every "?" on the Routing tab, and the Split tunnel badge, show their tooltip,
+    /// which updateRoutingTexts() keeps current.
+    @objc private func showRoutingHelp(_ sender: NSButton) {
+        guard let text = sender.toolTip, !text.isEmpty else { return }
+        showHelp(text, from: sender, store: &helpPopovers[ObjectIdentifier(sender)])
+    }
+
+    /// The symbol and tint for a per-entry status (plan D2); nil shows nothing.
+    static func statusSymbol(_ kind: EntryStatus.Kind) -> (name: String, tint: NSColor)? {
+        switch kind {
+        case .none:           return nil
+        case .invalid:        return ("xmark.circle.fill", .systemRed)
+        case .warning:        return ("exclamationmark.triangle.fill", .systemOrange)
+        case .failed:         return ("exclamationmark.triangle.fill", .systemRed)
+        case .needsReconnect: return ("arrow.clockwise.circle", .systemOrange)
+        case .pending:        return ("clock", .secondaryLabelColor)
+        case .notRouted:      return ("circle.dashed", .tertiaryLabelColor)
+        case .serverOverlap:  return ("arrow.triangle.merge", .systemBlue)
+        case .active:         return ("checkmark.circle.fill", .systemGreen)
+        }
+    }
+
+    /// What VoiceOver says before the detail.
+    static func statusName(_ kind: EntryStatus.Kind) -> String {
+        switch kind {
+        case .none:           return ""
+        case .invalid:        return "Invalid"
+        case .warning:        return "Warning"
+        case .failed:         return "Failed"
+        case .needsReconnect: return "Needs reconnect"
+        case .pending:        return "Being applied"
+        case .notRouted:      return "Not routed yet"
+        case .serverOverlap:  return "Overlaps a server route"
+        case .active:         return "Active"
+        }
+    }
+
     private func innerTab(_ label: String, _ content: NSView) -> NSTabViewItem {
         let holder = NSView()
         content.translatesAutoresizingMaskIntoConstraints = false
         holder.addSubview(content)
+        // The bottom is pinned so the tab's list takes the height the window gives
+        // it. Just below required: the tab view sizes the holder by frame, and while
+        // it is still zero-sized the content's minimum mustn't conflict with it.
+        let bottom = content.bottomAnchor.constraint(equalTo: holder.bottomAnchor, constant: -innerTabInset)
+        bottom.priority = .init(999)
         NSLayoutConstraint.activate([
             content.topAnchor.constraint(equalTo: holder.topAnchor, constant: innerTabInset),
             content.leadingAnchor.constraint(equalTo: holder.leadingAnchor, constant: innerTabInset),
             content.trailingAnchor.constraint(lessThanOrEqualTo: holder.trailingAnchor,
                                               constant: -innerTabInset),
-            content.bottomAnchor.constraint(lessThanOrEqualTo: holder.bottomAnchor,
-                                            constant: -innerTabInset),
+            bottom,
         ])
         let item = NSTabViewItem(identifier: label)
         item.label = label
         item.view = holder
         return item
+    }
+
+    /// One inner tab: a form on top, the list row taking the slack, and optionally a
+    /// form under it. Separate grids, so their label columns are given one width,
+    /// which the list row's label shares; the left edge then stays straight.
+    private func tabContent(top: NSGridView, listLabel: NSTextField, list: NSView,
+                            bottom: NSGridView?) -> NSView {
+        let grids = [top] + (bottom.map { [$0] } ?? [])
+        var labelWidth = ceil(listLabel.fittingSize.width)
+        for g in grids {
+            for r in 0..<g.numberOfRows {
+                if let v = g.cell(atColumnIndex: 0, rowIndex: r).contentView {
+                    labelWidth = max(labelWidth, ceil(v.fittingSize.width))
+                }
+            }
+        }
+        for g in grids {
+            g.column(at: 0).width = labelWidth
+            // Held at its own height: a grid gives slack to its rows, so without this
+            // the form, not the list, would take the window's extra height.
+            g.heightAnchor.constraint(equalToConstant: ceil(g.fittingSize.height)).isActive = true
+        }
+
+        let v = NSView()
+        v.translatesAutoresizingMaskIntoConstraints = false
+        listLabel.translatesAutoresizingMaskIntoConstraints = false
+        list.translatesAutoresizingMaskIntoConstraints = false
+        for x in grids + [listLabel, list] { v.addSubview(x) }
+        var cs = [
+            top.topAnchor.constraint(equalTo: v.topAnchor),
+            top.leadingAnchor.constraint(equalTo: v.leadingAnchor),
+            top.trailingAnchor.constraint(lessThanOrEqualTo: v.trailingAnchor),
+            list.topAnchor.constraint(equalTo: top.bottomAnchor, constant: 10),
+            list.leadingAnchor.constraint(equalTo: v.leadingAnchor, constant: labelWidth + 8),
+            list.trailingAnchor.constraint(equalTo: v.trailingAnchor),
+            // Level with the first row's text, as the grid's top-placed row was.
+            listLabel.topAnchor.constraint(equalTo: list.topAnchor, constant: 2),
+            listLabel.trailingAnchor.constraint(equalTo: list.leadingAnchor, constant: -8),
+        ]
+        if let bottom {
+            cs += [
+                bottom.topAnchor.constraint(equalTo: list.bottomAnchor, constant: 10),
+                bottom.leadingAnchor.constraint(equalTo: v.leadingAnchor),
+                bottom.trailingAnchor.constraint(lessThanOrEqualTo: v.trailingAnchor),
+                bottom.bottomAnchor.constraint(equalTo: v.bottomAnchor),
+            ]
+        } else {
+            cs.append(list.bottomAnchor.constraint(equalTo: v.bottomAnchor))
+        }
+        NSLayoutConstraint.activate(cs)
+        return v
+    }
+
+    /// A list with its buttons under it. The list takes any height above its
+    /// minimum; the buttons stay at the foot.
+    private func listStack(_ scroll: NSView, _ buttons: NSStackView, natural naturalHeight: CGFloat? = nil,
+                           minimum minimumHeight: CGFloat? = nil) -> NSView {
+        let stack = NSView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        buttons.translatesAutoresizingMaskIntoConstraints = false
+        // A stack view stretches past its buttons by default; the list takes the slack.
+        buttons.setHuggingPriority(.defaultHigh, for: .vertical)
+        stack.addSubview(scroll)
+        stack.addSubview(buttons)
+        let natural = scroll.heightAnchor.constraint(equalToConstant: naturalHeight ?? listNaturalHeight)
+        natural.priority = .defaultLow
+        let width = stack.widthAnchor.constraint(equalToConstant: routingWidth)
+        width.priority = .defaultLow
+        NSLayoutConstraint.activate([
+            scroll.topAnchor.constraint(equalTo: stack.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: stack.trailingAnchor),
+            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: minimumHeight ?? listMinimumHeight),
+            natural,
+            buttons.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 6),
+            buttons.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
+            buttons.trailingAnchor.constraint(lessThanOrEqualTo: stack.trailingAnchor),
+            buttons.bottomAnchor.constraint(equalTo: stack.bottomAnchor),
+            stack.widthAnchor.constraint(greaterThanOrEqualToConstant: routingWidth),
+            width,
+        ])
+        return stack
     }
 
     /// Show the form, or the placeholder when there is no profile to edit.
@@ -1757,43 +2188,37 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
         exceptionTable.headerView = nil
         // No striping: on a short list the empty-row stripes read as content.
         exceptionTable.usesAlternatingRowBackgroundColors = false
+        // The text column takes every width change; the status column stays an icon wide.
+        exceptionTable.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         let col = NSTableColumn(identifier: .init("exception"))
         col.resizingMask = .autoresizingMask
+        // Narrower than the list on purpose: the autoresizing style widens it to the
+        // clip view, while a wider start would push the status column out of sight.
+        col.width = 200
         exceptionTable.addTableColumn(col)
+        // Each entry's status, as an icon with the detail in its tooltip
+        // (RoutingStatus.entryStatuses). Trailing, so column 0 stays the editable text.
+        let statusCol = NSTableColumn(identifier: .init("status"))
+        statusCol.width = 22
+        statusCol.minWidth = 22
+        statusCol.maxWidth = 22
+        statusCol.resizingMask = []
+        exceptionTable.addTableColumn(statusCol)
         exceptionTable.dataSource = self
         exceptionTable.delegate = self
         scroll.documentView = exceptionTable
 
         exceptionButtons = [
-            iconButton("plus", #selector(addException), tooltip: "Add an excluded route"),
+            iconButton("plus", #selector(addException), tooltip: Self.routingText(.exclude).addTooltip),
             iconButton("minus", #selector(removeException), tooltip: "Remove selected route"),
         ]
-        let buttons = NSStackView(views: exceptionButtons.map { $0 as NSView }
-            + [hint("IPv4 CIDR, address, or host name — public ranges allowed")])
+        listHelp = helpButton("About list entries")
+        listHelp.toolTip = Self.listHelpText(.exclude)
+        let buttons = NSStackView(views: exceptionButtons.map { $0 as NSView } + [listHelp])
         buttons.orientation = .horizontal
         buttons.alignment = .centerY
         buttons.spacing = 6
-        buttons.translatesAutoresizingMaskIntoConstraints = false
-
-        // State the snapshot caveat where it will actually be read.
-        let caveat = hint("Host names resolve at connect time; later address changes aren't tracked.")
-        caveat.lineBreakMode = .byWordWrapping
-
-        let stack = NSStackView(views: [scroll, buttons, caveat])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 6
-        stack.translatesAutoresizingMaskIntoConstraints = false
-
-        NSLayoutConstraint.activate([
-            scroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            // Matched to the endpoint list. The inner tab view is sized to its
-            // tallest tab regardless, so a short list here just left dead space;
-            // spending it on visible rows is more use than padding.
-            scroll.heightAnchor.constraint(equalToConstant: 150),
-            stack.widthAnchor.constraint(greaterThanOrEqualToConstant: 520),
-        ])
-        return stack
+        return listStack(scroll, buttons)
     }
 
     private func buildEndpoints() -> NSView {
@@ -1827,6 +2252,7 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
             c.title = title
             c.width = CGFloat(w)
             c.minWidth = CGFloat(minW)
+            if idc == "star" { c.headerToolTip = Self.favouriteText }
             endpointTable.addTableColumn(c)
         }
         endpointTable.dataSource = self
@@ -1837,39 +2263,297 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
             iconButton("plus", #selector(addRow), tooltip: "Add endpoint"),
             iconButton("minus", #selector(removeRow), tooltip: "Remove selected endpoint"),
         ]
-        let buttons = NSStackView(views: endpointButtons.map { $0 as NSView }
-            + [hint("★ marks a favourite, shown at the top of the menu")])
+        let buttons = NSStackView(views: endpointButtons.map { $0 as NSView })
         buttons.orientation = .horizontal
         buttons.alignment = .centerY
         buttons.spacing = 6
-        buttons.translatesAutoresizingMaskIntoConstraints = false
-
-        let stack = NSStackView(views: [scroll, buttons])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 6
-        stack.translatesAutoresizingMaskIntoConstraints = false
-
-        NSLayoutConstraint.activate([
-            scroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 150),
-            stack.widthAnchor.constraint(greaterThanOrEqualToConstant: 520),
-        ])
-        return stack
+        return listStack(scroll, buttons)
     }
 
     // MARK: - Model
 
     func reload() {
         loadViewIfNeeded()
+        isDetached = false
         loading = true
         working = ConfigStore.shared.config.profiles
         currentIndex = working.isEmpty
             ? -1
             : (working.firstIndex { $0.id == ConfigStore.shared.config.activeProfileID } ?? 0)
         loading = false
+        filled = true
         refreshProfileList()
         loadProfileIntoFields()
+    }
+
+    /// Test-only: load an injected profile list instead of the config. Never reads
+    /// or writes ConfigStore.shared, which resolves the user's live config file; the
+    /// screenshot harness uses this so it can't touch it.
+    func reload(with profiles: [Profile], activeID: String) {
+        loadViewIfNeeded()
+        isDetached = true
+        loading = true
+        working = profiles
+        currentIndex = working.isEmpty ? -1 : (working.firstIndex { $0.id == activeID } ?? 0)
+        loading = false
+        refreshProfileList()
+        loadProfileIntoFields()
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        // A routing change saved elsewhere (an MCP tool) must reach the working copy
+        // before this pane saves again, or its next save would write the old lists back.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(configDidChange),
+            name: ConfigStore.didChangeNotification, object: nil)
+    }
+
+    @objc private func configDidChange() {
+        // A detached pane (the screenshot harness) never reads the config.
+        guard isViewLoaded, !isDetached else { return }
+        mergeSavedRouting(ConfigStore.shared.config.profiles)
+    }
+
+    /// Take each profile's routing from `saved` where it differs from the working copy
+    /// (RoutingSync.merge). The pane's own saves match already, so they change nothing.
+    /// Internal so a harness can drive it on a detached pane with literal profiles.
+    func mergeSavedRouting(_ saved: [Profile]) {
+        let merged = RoutingSync.merge(working: working, saved: saved)
+        guard !merged.changed.isEmpty else { return }
+        let current = hasSelection ? working[currentIndex].id : nil
+        loading = true
+        // An entry being typed in the list would land on a row that may have moved.
+        // It is dropped, as leaving a row blank drops it.
+        if let current, merged.changed.contains(current),
+           let editor = view.window?.firstResponder as? NSText,
+           let field = editor.delegate as? NSTextField, field.isDescendant(of: exceptionTable) {
+            field.abortEditing()
+        }
+        if let current, merged.changed.contains(current) { proxyTab.abortEditing() }
+        working = merged.profiles
+        loading = false
+        if let current, merged.changed.contains(current) { loadRoutingIntoFields() }
+    }
+
+    /// The Routing tab's controls from the working copy, leaving the General and
+    /// Endpoints tabs (and anything being typed there) alone.
+    private func loadRoutingIntoFields() {
+        guard hasSelection else { return }
+        loading = true
+        let la = working[currentIndex].lanAccess
+        lanAutoCheck.state = la.autoAddLocalSubnet ? .on : .off
+        excludeRadio.state = la.splitMode == .exclude ? .on : .off
+        includeRadio.state = la.splitMode == .include ? .on : .off
+        proxyTab.load(la.localProxy, mode: la.splitMode, hasProfile: true)
+        reloadList()
+        updateRoutingTexts()
+        loading = false
+    }
+
+    /// Show the Routing tab.
+    func selectRoutingTab() {
+        loadViewIfNeeded()
+        innerTabs.selectTabViewItem(withIdentifier: "Routing")
+    }
+
+    /// Show the Proxy tab.
+    func selectProxyTab() {
+        loadViewIfNeeded()
+        innerTabs.selectTabViewItem(withIdentifier: "Proxy")
+    }
+
+    /// The working copy of a profile, as the pane would save it (for a harness).
+    func workingProfile(id: String) -> Profile? {
+        working.first { $0.id == id }
+    }
+
+    /// Select the profile with this ID, saving the current one's fields first.
+    func selectProfile(id: String) {
+        guard let i = working.firstIndex(where: { $0.id == id }), i != currentIndex else { return }
+        captureFields()
+        currentIndex = i
+        refreshProfileList()
+        loadProfileIntoFields()
+    }
+
+    /// The list the table edits: the Exclude list in Exclude mode, the Include list
+    /// in Include mode. Every read and write of the table goes through here.
+    private var activeList: [String] {
+        get {
+            guard hasSelection else { return [] }
+            let la = working[currentIndex].lanAccess
+            return la.splitMode == .include ? la.includeRoutes : la.manualExceptionRoutes
+        }
+        set {
+            guard hasSelection else { return }
+            if working[currentIndex].lanAccess.splitMode == .include {
+                working[currentIndex].lanAccess.includeRoutes = newValue
+            } else {
+                working[currentIndex].lanAccess.manualExceptionRoutes = newValue
+            }
+        }
+    }
+
+    /// The texts that follow the mode, each entry's status, the Split tunnel badge,
+    /// and the list's buttons.
+    private func updateRoutingTexts() {
+        let mode = hasSelection ? working[currentIndex].lanAccess.splitMode : .exclude
+        let t = Self.routingText(mode)
+        listLabel.stringValue = t.listLabel
+        exceptionButtons.first?.toolTip = t.addTooltip
+        lanHelp.toolTip = Self.lanHelpText(mode)
+        listHelp.toolTip = Self.listHelpText(mode)
+        var notice: SplitLineNotice?
+        if hasSelection {
+            let id = working[currentIndex].id
+            let list = activeList
+            let support = splitSupportCurrent()
+            // Listed now rather than cached: the pane reloads and the list is edited far
+            // less often than this would need invalidating, and it is a handful of names.
+            let files = (try? FileManager.default.contentsOfDirectory(atPath: resolverDir)) ?? []
+            let s = routingStatus(id)
+            let computed = RoutingStatus.entryStatuses(
+                list: list, mode: mode, live: s.live, inputs: s.inputs,
+                resolverFiles: files.filter { !$0.hasPrefix(".") }.map { $0.lowercased() },
+                supportCurrent: support, profileID: id)
+            // A blank row is one being typed: nothing to say about it yet.
+            statuses = zip(list, computed).map {
+                $0.trimmingCharacters(in: .whitespaces).isEmpty ? .noStatus : $1
+            }
+            // Always direct applies at connect only, so a change made while this
+            // profile is connected waits for the next one.
+            let here = s.live.state != .notConnected && s.live.state != .otherProfile
+            let lan = here ? LiveSplit.localNetworkNotice(record: s.inputs?.record, profile: working[currentIndex]) : nil
+            notice = RoutingStatus.splitLineBadge(mode: mode, list: list, supportCurrent: support, live: s.live,
+                                                  localNetwork: lan)
+        } else {
+            statuses = []
+        }
+        showBadge(notice)
+        updateRemovals()
+        // Only the icons, and never the row being typed in. Reloading any column of the
+        // edited row makes NSTableView end the edit, so the app's status poll took the
+        // focus away every few seconds. That row's icon catches up on the next poll
+        // after the edit ends.
+        if let c = exceptionTable.tableColumns.firstIndex(where: { $0.identifier.rawValue == "status" }),
+           exceptionTable.numberOfRows > 0 {
+            var rowsToReload = IndexSet(0..<exceptionTable.numberOfRows)
+            if let editing = editingListRow() { rowsToReload.remove(editing) }
+            if !rowsToReload.isEmpty {
+                exceptionTable.reloadData(forRowIndexes: rowsToReload, columnIndexes: IndexSet(integer: c))
+            }
+        }
+        updateListButtons()
+    }
+
+    /// The list row whose text field is being edited, if any.
+    func editingListRow() -> Int? {
+        guard let editor = exceptionTable.window?.firstResponder as? NSTextView, editor.isFieldEditor,
+              let field = editor.delegate as? NSTextField, field.isDescendant(of: exceptionTable) else { return nil }
+        let row = exceptionTable.row(for: field)
+        return row >= 0 ? row : nil
+    }
+    /// Called by the app when its note about a live update changes.
+    func refreshLiveNote() {
+        guard isViewLoaded else { return }
+        updateRoutingTexts()
+    }
+    /// "+" stops at the list cap, which the connect path also cuts to.
+    private func updateListButtons() {
+        exceptionButtons.first?.isEnabled = hasSelection
+            && activeList.count < SplitTunnelRules.maxEntriesPerList
+    }
+
+    /// Called on reload and from the app's status poll.
+    func refreshSessionControls() {
+        guard isViewLoaded else { return }
+        updateRoutingTexts()
+        proxyTab.refreshStatus()
+    }
+
+    private func showBadge(_ notice: SplitLineNotice?) {
+        reconnectBadge.isHidden = notice == nil
+        reconnectBadge.toolTip = notice?.detail
+        reconnectBadge.attributedTitle = NSAttributedString(string: notice?.title ?? "", attributes: [
+            .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ])
+        reconnectBadge.setAccessibilityLabel(notice?.title)
+        reconnectBadge.setAccessibilityHelp(notice?.detail)
+    }
+
+    // MARK: - Removing while connected
+
+    /// The list's rows: the entries, with the shown profile's pending removals back at
+    /// the rows they were removed from.
+    private func rebuildRows() {
+        var out = activeList.indices.map { ListRow.entry($0) }
+        if hasSelection {
+            let id = working[currentIndex].id, mode = working[currentIndex].lanAccess.splitMode
+            let shown = removals.indices.filter { removals[$0].profileID == id && removals[$0].mode == mode }
+            for k in shown.sorted(by: { removals[$0].index < removals[$1].index }) {
+                out.insert(.removal(k), at: min(max(removals[k].index, 0), out.count))
+            }
+        }
+        rows = out
+    }
+
+    /// Rebuild the rows, then reload the list.
+    private func reloadList() {
+        rebuildRows()
+        exceptionTable.reloadData()
+    }
+
+    /// The display row of entry `i`.
+    private func displayRow(ofEntry i: Int) -> Int {
+        rows.firstIndex(of: .entry(i)) ?? i
+    }
+
+    /// Move each pending removal on (RoutingStatus.removalPhase): drop those that are
+    /// done, and redraw the rows whose phase changed. Rows leave with removeRows, not
+    /// a reload, so an entry being typed keeps its editor.
+    private func updateRemovals() {
+        guard !removals.isEmpty else { removalPhases = [:]; return }
+        var views: [String: (live: MCPLiveStatus.Outcome, inputs: RoutingLiveInputs?)] = [:]
+        var phases: [Int: RemovalPhase] = [:]
+        var keep: [Int] = []
+        for (k, r) in removals.enumerated() {
+            guard let p = working.first(where: { $0.id == r.profileID }) else { continue }
+            let s = views[r.profileID] ?? routingStatus(r.profileID)
+            views[r.profileID] = s
+            let list = r.mode == .include ? p.lanAccess.includeRoutes : p.lanAccess.manualExceptionRoutes
+            let phase = RoutingStatus.removalPhase(r, live: s.live, list: list, record: s.inputs?.record)
+            if phase != .done { keep.append(k); phases[k] = phase }
+        }
+        let oldRows = rows
+        let oldPhases = removalPhases
+        // Renumber: rows and phases are keyed by the index in `removals`.
+        var renumber: [Int: Int] = [:]
+        for (n, k) in keep.enumerated() { renumber[k] = n }
+        let gone = IndexSet(oldRows.indices.filter {
+            if case .removal(let k) = oldRows[$0] { return renumber[k] == nil }
+            return false
+        })
+        removals = keep.map { removals[$0] }
+        removalPhases = Dictionary(uniqueKeysWithValues: phases.compactMap { k, v in renumber[k].map { ($0, v) } })
+        rebuildRows()
+        if !gone.isEmpty {
+            if oldRows.count - gone.count == rows.count {
+                exceptionTable.removeRows(at: gone, withAnimation: .effectFade)
+            } else {
+                exceptionTable.reloadData()
+            }
+        }
+        // A removal whose phase changed (Removing… to failed) is redrawn; it has no editor.
+        let changed = IndexSet(rows.indices.filter {
+            guard case .removal(let k) = rows[$0] else { return false }
+            return oldPhases[keep[k]] != removalPhases[k]
+        })
+        if !changed.isEmpty, exceptionTable.numberOfRows == rows.count {
+            exceptionTable.reloadData(forRowIndexes: changed,
+                                      columnIndexes: IndexSet(0..<exceptionTable.numberOfColumns))
+        }
     }
 
     /// Repopulate the sidebar and re-select `currentIndex`.
@@ -1901,8 +2585,12 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
             authgroupField.stringValue = ""
             csdCheck.state = .off
             lanAutoCheck.state = .off
-            exceptionTable.reloadData()
+            excludeRadio.state = .on
+            includeRadio.state = .off
+            proxyTab.load(LocalProxySettings(), mode: .exclude, hasProfile: false)
+            reloadList()
             endpointTable.reloadData()
+            updateRoutingTexts()
             loading = false
             setDetailEnabled(false)
             return
@@ -1914,8 +2602,13 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
         authgroupField.stringValue = p.authgroup
         csdCheck.state = p.csdEnabled ? .on : .off
         lanAutoCheck.state = p.lanAccess.autoAddLocalSubnet ? .on : .off
-        exceptionTable.reloadData()
+        excludeRadio.state = p.lanAccess.splitMode == .exclude ? .on : .off
+        includeRadio.state = p.lanAccess.splitMode == .include ? .on : .off
+        proxyTab.load(p.lanAccess.localProxy, mode: p.lanAccess.splitMode, hasProfile: true)
+        reloadList()
         endpointTable.reloadData()
+        updateRoutingTexts()
+        refreshSessionControls()
         loading = false
     }
 
@@ -1925,8 +2618,9 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
         working[currentIndex].authgroup = authgroupField.stringValue.trimmingCharacters(in: .whitespaces)
         working[currentIndex].csdEnabled = (csdCheck.state == .on)
         working[currentIndex].lanAccess.autoAddLocalSubnet = (lanAutoCheck.state == .on)
-        // Exception routes are edited directly in the table, so there's no
-        // field to read back here.
+        working[currentIndex].lanAccess.splitMode = includeRadio.state == .on ? .include : .exclude
+        // Exception routes are edited directly in the table, and the Proxy tab writes
+        // its settings through onChange, so there's no field to read back for them.
     }
 
     /// Modeless: capture the form and persist. Endpoints with no key or host are
@@ -1934,17 +2628,33 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
     /// written to disk.
     @objc private func applyProfile() {
         guard !loading else { return }
+        let modeBefore = hasSelection ? working[currentIndex].lanAccess.splitMode : .exclude
         captureFields()
+        if hasSelection, working[currentIndex].lanAccess.splitMode != modeBefore {
+            // The Proxy tab's Include-mode reconnect hint reads the mode.
+            proxyTab.setMode(working[currentIndex].lanAccess.splitMode)
+            // The other list's blank row would otherwise wait there for the next
+            // switch back, looking like a saved entry.
+            working[currentIndex].lanAccess.manualExceptionRoutes.removeAll { $0.trimmingCharacters(in: .whitespaces).isEmpty }
+            working[currentIndex].lanAccess.includeRoutes.removeAll { $0.trimmingCharacters(in: .whitespaces).isEmpty }
+            reloadList()
+        }
+        updateRoutingTexts()
         persist()
     }
 
     private func persist() {
+        guard !isDetached, filled else { return }
         var out = working
         for i in out.indices {
             out[i].endpoints = out[i].endpoints.filter { !$0.key.isEmpty && !$0.host.isEmpty }
             // A freshly added row is blank until typed into; don't write those.
             out[i].lanAccess.manualExceptionRoutes =
                 out[i].lanAccess.manualExceptionRoutes.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            out[i].lanAccess.includeRoutes =
+                out[i].lanAccess.includeRoutes.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            out[i].lanAccess.localProxy.rules =
+                out[i].lanAccess.localProxy.rules.filter { !$0.pattern.trimmingCharacters(in: .whitespaces).isEmpty }
         }
         let activeID = out[safe: currentIndex]?.id ?? ConfigStore.shared.config.activeProfileID
         ConfigStore.shared.update { c in
@@ -1996,6 +2706,7 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
         let isUntouched = profile.endpoints.isEmpty
             && profile.authgroup.isEmpty
             && profile.lanAccess.manualExceptionRoutes.isEmpty
+            && profile.lanAccess.includeRoutes.isEmpty
             && (profile.name == "New Profile" || profile.name.isEmpty)
         if isUntouched {
             performDeleteProfile()
@@ -2184,9 +2895,11 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
         // stripped on the way to disk, so several of them are pure UI litter — and
         // they read as saved entries that simply aren't.
         dropBlankExceptions()
-        working[currentIndex].lanAccess.manualExceptionRoutes.append("")
-        exceptionTable.reloadData()
-        let row = working[currentIndex].lanAccess.manualExceptionRoutes.count - 1
+        guard activeList.count < SplitTunnelRules.maxEntriesPerList else { NSSound.beep(); return }
+        activeList.append("")
+        reloadList()
+        updateListButtons()
+        let row = displayRow(ofEntry: activeList.count - 1)
         exceptionTable.scrollRowToVisible(row)
         // Start editing straight away — a blank row is otherwise a dead end.
         exceptionTable.editColumn(0, row: row, with: nil, select: true)
@@ -2200,20 +2913,48 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
     @discardableResult
     private func dropBlankExceptions() -> Bool {
         guard hasSelection else { return false }
-        let before = working[currentIndex].lanAccess.manualExceptionRoutes.count
-        working[currentIndex].lanAccess.manualExceptionRoutes.removeAll {
+        let before = activeList.count
+        activeList.removeAll {
             $0.trimmingCharacters(in: .whitespaces).isEmpty
         }
-        return working[currentIndex].lanAccess.manualExceptionRoutes.count != before
+        return activeList.count != before
     }
 
+    /// Removes the selected entry. While this profile is connected and the entry is
+    /// applied, the row stays as Removing… until the live update has finished, and
+    /// comes back with its failure if the update didn't go live. A row that came back
+    /// that way is dismissed by removing it again.
     @objc private func removeException() {
         let s = exceptionTable.selectedRow
-        guard hasSelection,
-              s >= 0, s < working[currentIndex].lanAccess.manualExceptionRoutes.count else { return }
-        working[currentIndex].lanAccess.manualExceptionRoutes.remove(at: s)
-        exceptionTable.reloadData()
+        guard hasSelection, s >= 0, s < rows.count else { return }
+        switch rows[s] {
+        case .removal(let k):
+            guard case .failed = removalPhases[k] else { NSSound.beep(); return }
+            removals.remove(at: k)
+            removalPhases = [:]
+            reloadList()
+            updateRoutingTexts()
+        case .entry(let i):
+            removeEntry(i, row: s)
+        }
+    }
+    /// Entry `i` of the list, shown at table row `s`, removed as − removes it.
+    private func removeEntry(_ i: Int, row s: Int) {
+        let id = working[currentIndex].id
+        let mode = working[currentIndex].lanAccess.splitMode
+        let entry = activeList[i]
+        let status = routingStatus(id)
+        let waits = RoutingStatus.removalWaitsForUpdate(entry: entry, mode: mode, profileID: id,
+                                                        live: status.live, record: status.inputs?.record)
+        activeList.remove(at: i)
+        // Saved first: the removal waits for the change count this save makes.
         persist()
+        if waits {
+            removals.append(PendingRemoval(entry: entry, index: s, profileID: id, mode: mode,
+                                           seq: liveChangeSeq()))
+        }
+        reloadList()
+        updateRoutingTexts()
     }
 
     @objc private func addRow() {
@@ -2239,7 +2980,7 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
     func numberOfRows(in tableView: NSTableView) -> Int {
         if tableView === profileTable { return working.count }
         guard hasSelection else { return 0 }
-        if tableView === exceptionTable { return working[currentIndex].lanAccess.manualExceptionRoutes.count }
+        if tableView === exceptionTable { return rows.count }
         return working[currentIndex].endpoints.count
     }
 
@@ -2271,16 +3012,23 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
             return cell
         }
         if tableView === exceptionTable {
-            guard hasSelection,
-                  row < working[currentIndex].lanAccess.manualExceptionRoutes.count else { return nil }
+            guard hasSelection, row < rows.count else { return nil }
+            if case .removal(let k) = rows[row] {
+                return removalCell(removals[k], phase: removalPhases[k] ?? .removing,
+                                   status: tableColumn?.identifier.rawValue == "status")
+            }
+            guard case .entry(let i) = rows[row], i < activeList.count else { return nil }
+            if tableColumn?.identifier.rawValue == "status" {
+                return statusCell(statuses[safe: i] ?? .noStatus)
+            }
             let tf = NSTextField()
             tf.isBordered = false; tf.drawsBackground = false
-            tf.isEditable = true; tf.tag = row; tf.delegate = self
+            tf.isEditable = true; tf.tag = i; tf.delegate = self
             tf.identifier = NSUserInterfaceItemIdentifier("exception")
             tf.usesSingleLineMode = true
             tf.lineBreakMode = .byTruncatingTail
             tf.placeholderString = "192.168.1.0/24"
-            tf.stringValue = working[currentIndex].lanAccess.manualExceptionRoutes[row]
+            tf.stringValue = activeList[i]
             return tf
         }
         guard let col = tableColumn, hasSelection,
@@ -2291,6 +3039,7 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
             let b = NSButton(); b.setButtonType(.momentaryChange); b.isBordered = false
             b.title = ep.favorite ? "★" : "☆"; b.font = .systemFont(ofSize: 14)
             b.tag = row; b.target = self; b.action = #selector(toggleStar(_:))
+            b.toolTip = Self.favouriteText
             return b
         }
         let tf = NSTextField(); tf.isBordered = false; tf.drawsBackground = false
@@ -2321,6 +3070,56 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
             tf.placeholderString = inherited.isEmpty ? "none" : inherited
         default: break
         }
+        return tf
+    }
+
+    /// One entry's status icon: nothing for `.none`, otherwise the symbol with the
+    /// detail as its tooltip and accessibility label.
+    private func statusCell(_ s: EntryStatus) -> NSView {
+        let iv = NSImageView()
+        iv.identifier = NSUserInterfaceItemIdentifier("entryStatus")
+        guard let symbol = Self.statusSymbol(s.kind) else { return iv }
+        iv.image = NSImage(systemSymbolName: symbol.name, accessibilityDescription: nil)
+        iv.symbolConfiguration = .init(pointSize: 12, weight: .regular)
+        iv.contentTintColor = symbol.tint
+        iv.toolTip = s.detail
+        iv.setAccessibilityLabel(Self.statusName(s.kind) + ". " + s.detail)
+        return iv
+    }
+
+    /// A pending removal's row: the entry dimmed with a spinner while the update runs,
+    /// or restored with its failure when it didn't go live. Never editable.
+    private func removalCell(_ r: PendingRemoval, phase: RemovalPhase, status: Bool) -> NSView {
+        let detail: String
+        if case .failed(let s) = phase { detail = s.detail } else { detail = RoutingStatus.removingText }
+        if status {
+            if case .failed(let s) = phase { return statusCell(s) }
+            let spinner = NSProgressIndicator()
+            spinner.identifier = NSUserInterfaceItemIdentifier("removing")
+            spinner.style = .spinning
+            spinner.controlSize = .small
+            spinner.isDisplayedWhenStopped = true
+            spinner.toolTip = detail
+            spinner.setAccessibilityLabel("Removing. " + detail)
+            spinner.startAnimation(nil)
+            // Centred in the 22 pt column at the small size, not stretched over the row.
+            let holder = NSView()
+            spinner.translatesAutoresizingMaskIntoConstraints = false
+            holder.addSubview(spinner)
+            NSLayoutConstraint.activate([
+                spinner.centerXAnchor.constraint(equalTo: holder.centerXAnchor),
+                spinner.centerYAnchor.constraint(equalTo: holder.centerYAnchor),
+                spinner.widthAnchor.constraint(equalToConstant: 14),
+                spinner.heightAnchor.constraint(equalToConstant: 14),
+            ])
+            return holder
+        }
+        let tf = NSTextField(labelWithString: r.entry)
+        tf.identifier = NSUserInterfaceItemIdentifier("removal")
+        tf.lineBreakMode = .byTruncatingTail
+        tf.textColor = phase == .removing ? .tertiaryLabelColor : .labelColor
+        tf.toolTip = detail
+        tf.setAccessibilityHelp(detail)
         return tf
     }
 
@@ -2365,15 +3164,26 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
         // Endpoint cell editors carry the column identifier plus a row tag.
         if let tf = control as? NSTextField, tf.identifier?.rawValue == "exception" {
             let r = tf.tag
-            guard hasSelection,
-                  r < working[currentIndex].lanAccess.manualExceptionRoutes.count else { return }
+            guard hasSelection, r < activeList.count else { return }
             let typed = tf.stringValue.trimmingCharacters(in: .whitespaces)
             // Reject here rather than at connect time: the root helper refuses
             // the whole tunnel over one bad entry, and that failure is only
             // visible in the log.
             if !typed.isEmpty, !VPNRunner.isValidExceptionEntry(typed) {
                 NSSound.beep()
-                tf.stringValue = working[currentIndex].lanAccess.manualExceptionRoutes[r]
+                tf.stringValue = activeList[r]
+                return
+            }
+            if typed.isEmpty, !activeList[r].trimmingCharacters(in: .whitespaces).isEmpty {
+                // Clearing an entry that had text removes it, as − does (Removing… while
+                // it is still applied), so an emptied row never keeps routing. Deferred
+                // like the drop below.
+                let stored = activeList[r]
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.hasSelection, r < self.activeList.count, self.activeList[r] == stored,
+                          let s = self.rows.firstIndex(of: .entry(r)) else { return }
+                    self.removeEntry(r, row: s)
+                }
                 return
             }
             if typed.isEmpty {
@@ -2382,12 +3192,14 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
                 // session, and reloading inside it leaves the editor orphaned.
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self, self.dropBlankExceptions() else { return }
-                    self.exceptionTable.reloadData()
+                    self.reloadList()
+                    self.updateRoutingTexts()
                     self.persist()
                 }
                 return
             }
-            working[currentIndex].lanAccess.manualExceptionRoutes[r] = typed
+            activeList[r] = typed
+            updateRoutingTexts()
             persist()
             return
         }
@@ -2417,17 +3229,22 @@ final class ProfilesPane: SettingsPane, NSTableViewDataSource, NSTableViewDelega
 
 // ── AI Assistants pane ───────────────────────────────────────────────────────
 // The MCP server's switch, Show Config…, and the apps that have asked to use it with
-// the user's answers. Laid out like General: one right-aligned label column (the same
-// width as General's, so the window keeps its width), one control column, and the
-// explanations behind a "?". Removing an app means "ask again next time". Turning the
-// switch off removes the socket and keeps the answers.
-final class AIAssistantsPane: SettingsPane, NSTableViewDataSource, NSTableViewDelegate {
+// each one's access level. Laid out like General: one right-aligned label column (the
+// same width as General's, so the window keeps its width), one control column, and the
+// explanations behind a "?". A level is changed in place (the row's Access popup or
+// its context menu): one that takes access away applies at once, one that gives more
+// is confirmed first, and Custom… opens a per-tool checklist whose Save is the
+// confirmation. Removing an app means "ask again next time". Turning the switch off
+// removes the socket and keeps the levels.
+final class AIAssistantsPane: SettingsPane, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
     override var naturalWidth: CGFloat { 540 }
 
     private(set) var mcpCheck: NSButton!
     private(set) var helpButton: NSButton!
     private(set) var helpPopover: NSPopover?
-    private(set) var mcpHint: NSTextField!
+    /// The server's state as a dot and a short word, like General's Privileged helper.
+    private(set) var mcpLight: NSImageView!
+    private(set) var mcpStatusText: NSTextField!
     private(set) var showConfigButton: NSButton!
     private(set) var tableView: NSTableView!
     private(set) var removeButton: NSButton!
@@ -2436,6 +3253,8 @@ final class AIAssistantsPane: SettingsPane, NSTableViewDataSource, NSTableViewDe
     private(set) var emptyLabel: NSTextField!
     /// The Show Config sheet while it is open.
     private(set) var configSheet: MCPConfigSheet?
+    /// The Custom checklist while it is open.
+    private(set) var customSheet: MCPCustomAccessSheet?
     private var loading = false
     private(set) var shown: [MCPApprovalRecord] = []
 
@@ -2458,24 +3277,47 @@ final class AIAssistantsPane: SettingsPane, NSTableViewDataSource, NSTableViewDe
     var approvalsProvider: () -> MCPHostApprovals? = {
         (NSApp.delegate as? AppDelegate)?.mcpApprovals
     }
+    /// Asks before a level that lets the app use more tools; `done(true)` means go
+    /// ahead. The app's is a sheet on the Settings window. A harness answers without one.
+    var confirmChange: (_ record: MCPApprovalRecord, _ access: MCPAccess, _ window: NSWindow?,
+                        _ done: @escaping (Bool) -> Void) -> Void = AIAssistantsPane.askToChange
 
-    private static let dateFormatter: DateFormatter = {
+    /// The Date column: the day only, with a two-digit year in the locale's order
+    /// (09/22/26, 26/09/22), which fits its 64 pt where a four-digit year does not.
+    /// The date and time are in its tooltip.
+    static let dateFormatter: DateFormatter = {
         let f = DateFormatter()
-        f.dateStyle = .short
+        f.setLocalizedDateFormatFromTemplate("yyMMdd")
+        return f
+    }()
+    private static let dateTimeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .medium
         f.timeStyle = .short
         return f
     }()
 
+    /// The Access popup's levels, in order; Custom… follows a separator.
+    static let popupLevels: [MCPAccessLevel] = [.notAllowed, .readOnly, .readAndSettings, .fullControl]
+    static let customTitle = "Custom…"
+
     static let mcpExplanation =
-        "Lets AI assistants such as Kiro or Claude check and control the VPN through a helper "
-        + "in this app. It talks to the app over a local socket only; nothing listens on the network.\n\n"
-        + "The first time an app starts the helper, AnywayConnect asks whether to allow it. "
-        + "Apps lists your answers; remove one to be asked again. The list is a consent record: "
+        "Lets AI assistants such as Kiro or Claude check and control AnywayConnect through a helper "
+        + "in this app. Local only: the helper talks to the app over a socket on this Mac, and nothing "
+        + "listens on the network.\n\n"
+        + "The first time an app starts the helper, AnywayConnect asks which access to give it: "
+        + "Read only (status, endpoints, routing and logs), Read and change settings (also profiles, "
+        + "routing lists, the local proxy and the public IP check), or Full control (also connect and "
+        + "disconnect). A call outside its level asks again, to allow it once or always.\n\n"
+        + "Apps lists each app's level. Change it with the Access menu, choose Custom… to pick tools "
+        + "one by one, or remove the app to be asked again. The list is a consent record: "
         + "it doesn't stop software already running as you from going through an app you allowed.\n\n"
-        + "Turning this off removes the socket and keeps the answers."
+        + "Turning this off removes the socket and keeps the levels."
 
     override func content() -> NSView {
-        mcpCheck = check("Allow AI assistants to control AnywayConnect", #selector(applyMCP))
+        // "MCP server:" is the row's label; what it allows is in the "?".
+        mcpCheck = check("Enable", #selector(applyMCP))
+        mcpCheck.setAccessibilityLabel("Enable the MCP server")
         // The same "?" as General's public IP row.
         helpButton = NSButton(title: "", target: self, action: #selector(showMCPHelp))
         helpButton.bezelStyle = .helpButton
@@ -2487,10 +3329,21 @@ final class AIAssistantsPane: SettingsPane, NSTableViewDataSource, NSTableViewDe
         mcpRow.orientation = .horizontal
         mcpRow.alignment = .centerY
         mcpRow.spacing = 4
-        // One fixed line, so a status change can never move the layout.
-        mcpHint = hint("", fixedLines: 1)
-        mcpHint.lineBreakMode = .byTruncatingTail
+        mcpLight = statusLight()
+        mcpStatusText = statusText("—")
+        mcpStatusText.lineBreakMode = .byTruncatingTail
         showConfigButton = button("Show Config…", #selector(showConfig))
+        // Laid out as General's status rows: the dot and word, then the button at the
+        // right edge of the same width.
+        let statusSpacer = NSView()
+        statusSpacer.translatesAutoresizingMaskIntoConstraints = false
+        statusSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        let mcpStatusRow = NSStackView(views: [mcpLight, mcpStatusText, statusSpacer, showConfigButton])
+        mcpStatusRow.orientation = .horizontal
+        mcpStatusRow.alignment = .centerY
+        mcpStatusRow.spacing = 6
+        mcpStatusRow.translatesAutoresizingMaskIntoConstraints = false
+        mcpStatusRow.widthAnchor.constraint(equalToConstant: kHintWidth).isActive = true
 
         tableView = NSTableView()
         tableView.identifier = NSUserInterfaceItemIdentifier("approvedHosts")
@@ -2498,12 +3351,14 @@ final class AIAssistantsPane: SettingsPane, NSTableViewDataSource, NSTableViewDe
         tableView.usesAlternatingRowBackgroundColors = true
         tableView.allowsEmptySelection = true
         tableView.allowsMultipleSelection = false
-        // Widths 190/70/104 plus 3 x 6 = 382, inside the 383 pt left by kHintWidth after
-        // the 2 pt bezel and a 15 pt legacy scroller. App takes whatever else there is.
+        // Widths 120/180/64 plus 3 x 6 = 382, inside the 383 pt left by kHintWidth after
+        // the 2 pt bezel and a 15 pt legacy scroller. App takes whatever else there is;
+        // Access fits its small popup at the longest level (Read and change settings,
+        // 175 pt), and Date shows the day only.
         tableView.intercellSpacing = NSSize(width: 6, height: 2)
         tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
-        for (id, title, w, minW) in [("app", "App", 190, 120), ("decision", "Decision", 70, 70),
-                                     ("date", "Date", 104, 104)] {
+        for (id, title, w, minW) in [("app", "App", 120, 120), ("access", "Access", 180, 180),
+                                     ("date", "Date", 64, 64)] {
             let c = NSTableColumn(identifier: .init(id))
             c.title = title
             c.width = CGFloat(w)
@@ -2512,6 +3367,10 @@ final class AIAssistantsPane: SettingsPane, NSTableViewDataSource, NSTableViewDe
         }
         tableView.dataSource = self
         tableView.delegate = self
+        let rowMenu = NSMenu()
+        rowMenu.autoenablesItems = false
+        rowMenu.delegate = self
+        tableView.menu = rowMenu
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
@@ -2564,8 +3423,7 @@ final class AIAssistantsPane: SettingsPane, NSTableViewDataSource, NSTableViewDe
 
         let rows: [[NSView]] = [
             [formLabel("MCP server:"), mcpRow],
-            [NSGridCell.emptyContentView, mcpHint],
-            [NSGridCell.emptyContentView, showConfigButton],
+            [formLabel("Status:"), mcpStatusRow],
             [formLabel("Apps:"), list],
             [NSGridCell.emptyContentView, listButtons],
         ]
@@ -2575,7 +3433,7 @@ final class AIAssistantsPane: SettingsPane, NSTableViewDataSource, NSTableViewDe
             else { return nil }
             return grid.row(at: i)
         }
-        row(mcpHint)?.topPadding = -4          // hugging the checkbox, like "Detected:"
+        row(mcpStatusRow)?.topPadding = 4
         row(list)?.topPadding = 14
         row(list)?.yPlacement = .top
         // General's widest label, so both panes share one label column and the window
@@ -2655,18 +3513,33 @@ final class AIAssistantsPane: SettingsPane, NSTableViewDataSource, NSTableViewDe
         return mcpCheck.state == .on ? .unavailable("not running in this process") : .off
     }
 
-    /// Show the server's state under the checkbox, and whether Show Config can work.
-    func refreshMCPHint() {
-        guard mcpHint != nil else { return }
-        let status = currentMCPStatus()
+    /// The dot, the word and its tooltip for a server state.
+    static func mcpStatusLine(_ status: MCPServer.Status) -> (word: String, colour: NSColor, detail: String) {
         switch status {
-        case .off:                      mcpHint.stringValue = "Off."
-        case .listening:                mcpHint.stringValue = "On, local only."
-        case .unavailable(let reason):  mcpHint.stringValue = "Couldn't start: \(reason)."
+        case .off:
+            return ("Off", .tertiaryLabelColor, "The MCP server is off; AI assistants can't reach AnywayConnect.")
+        case .listening:
+            return ("Running", .systemGreen, "Listening on a local socket; nothing listens on the network.")
+        case .unavailable(let reason):
+            // The reason on the row too: it is what the user needs to act on.
+            return ("Couldn't start: \(reason)", .systemOrange, "Couldn't start: \(reason).")
         case .unsigned:
-            mcpHint.stringValue = "Needs an Apple-issued signing identity. This build is ad-hoc signed."
+            return ("Unavailable in this build", .tertiaryLabelColor,
+                    "Needs an Apple-issued signing identity. This build is ad-hoc signed.")
         }
-        mcpHint.toolTip = mcpHint.stringValue
+    }
+
+    /// Show the server's state on the Status row, and whether Show Config can work.
+    func refreshMCPHint() {
+        guard mcpStatusText != nil else { return }
+        let status = currentMCPStatus()
+        let line = Self.mcpStatusLine(status)
+        mcpLight.contentTintColor = line.colour
+        mcpStatusText.stringValue = line.word
+        mcpStatusText.textColor = line.colour == .tertiaryLabelColor ? .secondaryLabelColor : .labelColor
+        mcpStatusText.toolTip = line.detail
+        mcpLight.toolTip = line.detail
+        mcpStatusText.setAccessibilityHelp(line.detail)
         let signed = status != .unsigned
         mcpCheck.isEnabled = signed
         // A translocated app runs from a randomised path that disappears, so a config
@@ -2695,8 +3568,16 @@ final class AIAssistantsPane: SettingsPane, NSTableViewDataSource, NSTableViewDe
 
     func reloadList() {
         guard tableView != nil else { return }
+        // The list is newest first, so a changed answer moves to the top; the selection
+        // follows the app, not the row number.
+        let selectedKey = shown[safe: tableView.selectedRow]?.key
         shown = approvalsProvider()?.records ?? []
         tableView.reloadData()
+        if let k = selectedKey, let row = shown.firstIndex(where: { $0.key == k }) {
+            tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        } else {
+            tableView.deselectAll(nil)
+        }
         if let err = approvalsProvider()?.lastSaveError {
             saveErrorHint.stringValue = "Couldn't save the list: \(err)."
         } else {
@@ -2706,11 +3587,21 @@ final class AIAssistantsPane: SettingsPane, NSTableViewDataSource, NSTableViewDe
         updateListControls()
     }
 
+    /// Whether levels can be changed here: a signed build with the app's approvals.
+    private var canChange: Bool { currentMCPStatus() != .unsigned && approvalsProvider() != nil }
+
     private func updateListControls() {
         guard removeAllButton != nil else { return }
-        let usable = currentMCPStatus() != .unsigned && approvalsProvider() != nil
+        let usable = canChange
         removeAllButton.isEnabled = usable && !shown.isEmpty
         removeButton.isEnabled = usable && shown.indices.contains(tableView.selectedRow)
+        let col = tableView.column(withIdentifier: .init("access"))
+        if col >= 0 {
+            for row in shown.indices {
+                (tableView.view(atColumn: col, row: row, makeIfNecessary: false)?.subviews
+                    .first { $0 is NSPopUpButton } as? NSPopUpButton)?.isEnabled = usable
+            }
+        }
         emptyLabel.isHidden = !shown.isEmpty
         emptyLabel.stringValue = currentMCPStatus() != .unsigned ? "No apps have asked yet."
             : "Needs an Apple-issued signing identity."
@@ -2719,6 +3610,172 @@ final class AIAssistantsPane: SettingsPane, NSTableViewDataSource, NSTableViewDe
     @objc private func removeAll() {
         // No confirmation: undoing it costs one prompt per app (annotate's Forget All).
         approvalsProvider()?.removeAll()
+    }
+
+    /// The Access popup of `row`, for harnesses.
+    func accessPopup(row: Int) -> NSPopUpButton? {
+        let col = tableView.column(withIdentifier: .init("access"))
+        guard col >= 0, shown.indices.contains(row) else { return nil }
+        return tableView.view(atColumn: col, row: row, makeIfNecessary: true)?.subviews
+            .first { $0 is NSPopUpButton } as? NSPopUpButton
+    }
+
+    @objc private func accessChosen(_ sender: MCPAccessPopUpButton) {
+        guard let r = shown.first(where: { $0.key == sender.recordKey }),
+              let raw = sender.selectedItem?.representedObject as? String,
+              let level = MCPAccessLevel(rawValue: raw) else { reloadList(); return }
+        choose(level, for: r)
+    }
+
+    /// A level chosen from the row's popup or context menu. Custom opens the checklist,
+    /// also for an app that is Custom already.
+    func choose(_ level: MCPAccessLevel, for r: MCPApprovalRecord) {
+        if level == .custom { openCustomSheet(r) } else { change(r, to: MCPAccess(level: level)) }
+    }
+
+    /// Whether the app's record still has the identity and access `r` had.
+    private static func unchanged(_ r: MCPApprovalRecord, in approvals: MCPHostApprovals) -> Bool {
+        guard let now = approvals.records.first(where: { $0.key == r.key }) else { return false }
+        return now.sameIdentity(as: r) && now.access == r.access
+    }
+
+    /// A level that takes access away (its tools are a subset of the current ones)
+    /// applies at once. One that gives more is confirmed with the identity the record
+    /// carries, and applies only if the record still carries that identity and access
+    /// when the user confirms. Anything not applied puts the popup back.
+    func change(_ r: MCPApprovalRecord, to access: MCPAccess) {
+        guard canChange, let approvals = approvalsProvider(), r.access != access else { reloadList(); return }
+        guard access.widens(over: r.access) else {
+            approvals.setAccess(key: r.key, to: access)
+            return
+        }
+        confirmChange(r, access, view.window) { [weak self] ok in
+            guard let self else { return }
+            if ok, let approvals = self.approvalsProvider(), Self.unchanged(r, in: approvals) {
+                approvals.setAccess(key: r.key, to: access)
+            } else {
+                self.reloadList()
+            }
+        }
+    }
+
+    /// Opens the per-tool checklist as a sheet. Save stores Custom with the checked
+    /// tools (and any tool names this build doesn't know, kept as they were); the sheet
+    /// shows the identity, so Save is the confirmation.
+    func openCustomSheet(_ r: MCPApprovalRecord) {
+        guard canChange, customSheet == nil, let parent = view.window else { reloadList(); return }
+        let sheet = MCPCustomAccessSheet(record: r)
+        sheet.onClose = { [weak self] tools in
+            guard let self else { return }
+            self.customSheet = nil
+            if let tools, let approvals = self.approvalsProvider(), Self.unchanged(r, in: approvals) {
+                approvals.setAccess(key: r.key, to: MCPAccess(level: .custom, tools: tools))
+            }
+            self.reloadList()
+        }
+        customSheet = sheet
+        parent.beginSheet(sheet.window)
+    }
+
+    /// What a level lets an app do, in words.
+    static func capabilities(_ access: MCPAccess) -> String {
+        switch access.level {
+        case .notAllowed:
+            return "It won't be able to use any tool."
+        case .readOnly:
+            return "It will be able to see the VPN status, endpoints, routing and logs."
+        case .readAndSettings:
+            return "It will be able to see the VPN status, endpoints, routing and logs, switch profiles, "
+                + "change the routing lists and the Local VPN proxy, and refresh the public IP."
+        case .fullControl:
+            return "It will be able to see the VPN status, endpoints, routing and logs, switch profiles, "
+                + "change the routing lists and the Local VPN proxy, refresh the public IP, and connect or disconnect."
+        case .custom:
+            let names = access.allowedOps.map(\.rawValue)
+            return names.isEmpty ? "It won't be able to use any tool."
+                : "It will be able to use " + names.joined(separator: ", ") + "."
+        }
+    }
+
+    /// The confirmation's two texts: the same facts the first-use prompt shows.
+    static func changeConfirmation(_ r: MCPApprovalRecord, to access: MCPAccess) -> (message: String, detail: String) {
+        let name = MCPText.oneLine(r.name, max: 120)
+        var lines = [capabilities(access)]
+        switch r.kind {
+        case .signed:
+            lines.append(MCPText.oneLine(r.identityLabel, max: 400))
+        case .unsigned:
+            lines.append("Unsigned, identified by path. Whatever program is at this path later gets the same access.")
+        }
+        lines.append(MCPText.oneLine(r.path, max: 1024))
+        let exe = (r.path as NSString).lastPathComponent
+        if MCPHostName.isInterpreter(exe) {
+            lines.append("“\(MCPText.oneLine(exe, max: MCPHostName.maxCharacters))” runs other programs. "
+                + "Allowing it allows everything it runs, now and later.")
+        }
+        if r.kind == .signed {
+            lines.append("Only this signature is allowed. Another app, or this one signed differently, is asked about again.")
+        }
+        return ("Change “\(name)” to \(access.level.displayName)?", lines.joined(separator: "\n\n"))
+    }
+
+    static let changeTitle = "Change"
+
+    /// A sheet on the Settings window. Cancel is the default button (Return) and Change
+    /// has no key, as the first-use prompt's Return means Don't Allow, so a stray
+    /// keystroke can never grant.
+    static func askToChange(_ r: MCPApprovalRecord, _ access: MCPAccess, _ window: NSWindow?,
+                            _ done: @escaping (Bool) -> Void) {
+        guard let window else { done(false); return }
+        let t = changeConfirmation(r, to: access)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = t.message
+        alert.informativeText = t.detail
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: changeTitle)
+        alert.beginSheetModal(for: window) { done($0 == .alertSecondButtonReturn) }
+        // Once the sheet is up: NSAlert assigns the keys itself while presenting it.
+        alert.buttons[0].keyEquivalent = "\r"
+        alert.buttons[1].keyEquivalent = ""
+        alert.window.defaultButtonCell = alert.buttons[0].cell as? NSButtonCell
+    }
+
+    // MARK: - The row's context menu
+
+    func menuNeedsUpdate(_ menu: NSMenu) { fillRowMenu(menu, row: tableView.clickedRow) }
+
+    /// The context menu for `row` (the clicked one; -1 for none, which leaves it empty):
+    /// the five levels with the current one checked, then Remove.
+    func fillRowMenu(_ menu: NSMenu, row: Int) {
+        menu.removeAllItems()
+        guard canChange, let r = shown[safe: row] else { return }
+        for level in Self.popupLevels + [.custom] {
+            let item = NSMenuItem(title: level == .custom ? Self.customTitle : level.displayName,
+                                  action: #selector(menuChoose(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = [r.key, level.rawValue]
+            item.state = r.access.level == level ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let remove = NSMenuItem(title: "Remove", action: #selector(menuRemove(_:)), keyEquivalent: "")
+        remove.target = self
+        remove.representedObject = r.key
+        menu.addItem(remove)
+    }
+
+    @objc private func menuChoose(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [String], pair.count == 2,
+              let r = shown.first(where: { $0.key == pair[0] }),
+              let level = MCPAccessLevel(rawValue: pair[1]) else { return }
+        choose(level, for: r)
+    }
+
+    @objc private func menuRemove(_ sender: NSMenuItem) {
+        guard let key = (sender.representedObject as? String) else { return }
+        if shown[safe: tableView.selectedRow]?.key == key { tableView.deselectAll(nil) }
+        approvalsProvider()?.remove(key: key)
     }
 
     @objc private func removeSelected() {
@@ -2780,10 +3837,39 @@ final class AIAssistantsPane: SettingsPane, NSTableViewDataSource, NSTableViewDe
             let identity = text(MCPText.oneLine(r.identityLabel, max: 120), size: 11, secondary: true,
                                 truncation: .byTruncatingMiddle)
             place([name, identity])
-        case "decision":
-            place([text(r.decision == .allowed ? "Allowed" : "Not allowed", size: 11)])
+        case "access":
+            let popup = MCPAccessPopUpButton(frame: .zero, pullsDown: false)
+            popup.controlSize = .small
+            popup.font = .systemFont(ofSize: NSFont.systemFontSize(for: .small))
+            popup.recordKey = r.key
+            for level in Self.popupLevels {
+                popup.addItem(withTitle: level.displayName)
+                popup.lastItem?.representedObject = level.rawValue
+            }
+            popup.menu?.addItem(.separator())
+            // The current state reads "Custom"; on another level the item opens the checklist.
+            popup.addItem(withTitle: r.access.level == .custom ? MCPAccessLevel.custom.displayName : Self.customTitle)
+            popup.lastItem?.representedObject = MCPAccessLevel.custom.rawValue
+            popup.lastItem?.toolTip = "Choose the tools one by one"
+            if let i = popup.itemArray.firstIndex(where: { ($0.representedObject as? String) == r.access.level.rawValue }) {
+                popup.selectItem(at: i)
+            }
+            popup.toolTip = "May use: " + MCPPromptLayout.toolList(r.access)
+            popup.setAccessibilityLabel("Access for \(MCPText.oneLine(r.name, max: 120))")
+            popup.target = self
+            popup.action = #selector(accessChosen(_:))
+            popup.isEnabled = canChange
+            popup.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(popup)
+            NSLayoutConstraint.activate([
+                popup.leadingAnchor.constraint(equalTo: cell.leadingAnchor),
+                popup.trailingAnchor.constraint(equalTo: cell.trailingAnchor),
+                popup.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            ])
         case "date":
-            place([text(Self.dateFormatter.string(from: r.decidedAt), size: 11)])
+            let date = text(Self.dateFormatter.string(from: r.decidedAt), size: 11)
+            date.toolTip = Self.dateTimeFormatter.string(from: r.decidedAt)
+            place([date])
         default:
             return nil
         }
@@ -2791,79 +3877,184 @@ final class AIAssistantsPane: SettingsPane, NSTableViewDataSource, NSTableViewDe
     }
 }
 
-// ── Logs pane ────────────────────────────────────────────────────────────────
-final class LogsPane: SettingsPane {
-    override var naturalWidth: CGFloat { 680 }
-    override var minimumWidth: CGFloat { 520 }
-    override var isResizablePane: Bool { true }
+/// The Access popup of one row of AI Assistants' list; it knows its app's key, so the
+/// choice reaches the right record however the rows have moved.
+final class MCPAccessPopUpButton: NSPopUpButton {
+    var recordKey = ""
+}
 
-    private var textView: NSTextView!
-    private var timer: Timer?
+/// Escape cancels the Custom checklist.
+final class MCPCustomAccessWindow: NSWindow {
+    var onCancel: (() -> Void)?
+    override func cancelOperation(_ sender: Any?) { onCancel?() }
+}
 
-    override func content() -> NSView {
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.borderType = .bezelBorder
-        scroll.translatesAutoresizingMaskIntoConstraints = false
+/// "Tools “Kiro” may use": one checkbox per tool, grouped by category, starting from
+/// what the app may use now. Save hands back the checked tool names plus any names in
+/// the record that this build doesn't know (kept, never granting); Cancel hands back
+/// nothing. Return means Cancel and Save has no key, so a stray keystroke never grants.
+final class MCPCustomAccessSheet: NSObject {
+    static let width: CGFloat = 360
+    static let inset: CGFloat = 20
 
-        textView = NSTextView()
-        textView.isEditable = false
-        textView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        textView.isVerticallyResizable = true
-        textView.isHorizontallyResizable = false
-        textView.autoresizingMask = [.width]
-        textView.textContainer?.widthTracksTextView = true
-        scroll.documentView = textView
+    let window: MCPCustomAccessWindow
+    let record: MCPApprovalRecord
+    private(set) var checkboxes: [MCPOp: NSButton] = [:]
+    /// The group titles, top to bottom.
+    private(set) var groupLabels: [NSTextField] = []
+    private(set) var cancelButton: NSButton!
+    private(set) var saveButton: NSButton!
+    /// Called once, when the sheet has closed: the tools to store, or nil for Cancel.
+    var onClose: ((_ tools: [String]?) -> Void)?
 
-        let natural = scroll.heightAnchor.constraint(equalToConstant: 420)
-        natural.priority = .defaultLow
-        NSLayoutConstraint.activate([
-            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 200),
-            natural,
-        ])
-
-        let buttons = NSStackView(views: [button("Refresh", #selector(refreshAction), width: 90),
-                                          button("Open in Console", #selector(openConsole), width: 150)])
-        buttons.orientation = .horizontal
-        buttons.alignment = .centerY
-        buttons.spacing = 8
-        buttons.translatesAutoresizingMaskIntoConstraints = false
-
-        let body = column([scroll, buttons], spacing: 12)
-        scroll.widthAnchor.constraint(equalTo: body.widthAnchor).isActive = true
-        return body
+    init(record: MCPApprovalRecord) {
+        self.record = record
+        window = MCPCustomAccessWindow(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 200),
+                                       styleMask: [.titled], backing: .buffered, defer: false)
+        super.init()
+        window.isReleasedWhenClosed = false
+        window.onCancel = { [weak self] in self?.cancel() }
+        build()
     }
 
-    @objc private func refreshAction() { refresh() }
+    func checkbox(for op: MCPOp) -> NSButton? { checkboxes[op] }
 
-    func refresh() {
-        loadViewIfNeeded()
-        let log = VPNRunner.shared.readLog()
-        textView.string = log.isEmpty ? "(no log yet — connect to generate output)" : log
-        textView.scrollToEndOfDocument(nil)
-        if timer == nil {
-            timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-                guard let self = self else { return }
-                let l = VPNRunner.shared.readLog()
-                if l != self.textView.string {
-                    self.textView.string = l
-                    self.textView.scrollToEndOfDocument(nil)
-                }
-            }
+    /// The checked tools, in MCPOp order.
+    var checkedTools: [String] {
+        MCPOp.allCases.filter { checkboxes[$0]?.state == .on }.map(\.rawValue)
+    }
+
+    private func build() {
+        let name = MCPText.oneLine(record.name, max: 120)
+        func label(_ s: String, _ font: NSFont, _ color: NSColor = .labelColor) -> NSTextField {
+            let f = NSTextField(wrappingLabelWithString: s)
+            f.font = font
+            f.textColor = color
+            f.isSelectable = false
+            f.preferredMaxLayoutWidth = Self.width - 2 * Self.inset
+            return f
         }
+        var rows: [NSView] = [label("Tools “\(name)” may use", .boldSystemFont(ofSize: 13))]
+        let identity: String
+        switch record.kind {
+        case .signed:   identity = MCPText.oneLine(record.identityLabel, max: 400)
+        case .unsigned: identity = "Unsigned, identified by path: " + MCPText.oneLine(record.path, max: 1024)
+        }
+        let id = label(identity, .systemFont(ofSize: 11), .secondaryLabelColor)
+        id.toolTip = AIAssistantsPane.identityTooltip(record)
+        rows.append(id)
+        let allowed = Set(record.access.allowedOps)
+        var groups: [NSView] = []
+        for category in MCPToolCategory.allCases {
+            let title = label(category.displayName, .systemFont(ofSize: 12, weight: .semibold))
+            groupLabels.append(title)
+            var items: [NSView] = [title]
+            for op in MCPOp.allCases where op.category == category {
+                let b = NSButton(checkboxWithTitle: op.title, target: nil, action: nil)
+                b.toolTip = op.rawValue
+                b.state = allowed.contains(op) ? .on : .off
+                checkboxes[op] = b
+                items.append(b)
+            }
+            let g = NSStackView(views: items)
+            g.orientation = .vertical
+            g.alignment = .leading
+            g.spacing = 4
+            g.setCustomSpacing(6, after: title)
+            groups.append(g)
+        }
+        let groupStack = NSStackView(views: groups)
+        groupStack.orientation = .vertical
+        groupStack.alignment = .leading
+        groupStack.spacing = 12
+        rows.append(groupStack)
+
+        let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelTapped))
+        cancel.bezelStyle = .rounded
+        cancel.keyEquivalent = "\r"
+        let save = NSButton(title: "Save", target: self, action: #selector(saveTapped))
+        save.bezelStyle = .rounded
+        save.keyEquivalent = ""
+        cancelButton = cancel
+        saveButton = save
+        let spacer = NSView()
+        spacer.translatesAutoresizingMaskIntoConstraints = false
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        let buttons = NSStackView(views: [spacer, save, cancel])
+        buttons.orientation = .horizontal
+        buttons.spacing = 12
+        buttons.translatesAutoresizingMaskIntoConstraints = false
+        rows.append(buttons)
+
+        let stack = NSStackView(views: rows)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.setCustomSpacing(14, after: id)
+        stack.setCustomSpacing(18, after: groupStack)
+        stack.edgeInsets = NSEdgeInsets(top: Self.inset, left: Self.inset, bottom: Self.inset, right: Self.inset)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView()
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            content.widthAnchor.constraint(equalToConstant: Self.width),
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: content.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            buttons.widthAnchor.constraint(equalToConstant: Self.width - 2 * Self.inset),
+        ])
+        window.contentView = content
+        window.setContentSize(content.fittingSize)
+        window.defaultButtonCell = cancel.cell as? NSButtonCell
+        window.initialFirstResponder = cancel
     }
 
-    func stopTimer() { timer?.invalidate(); timer = nil }
+    @objc private func cancelTapped() { cancel() }
+    @objc private func saveTapped() { save() }
 
-    @objc private func openConsole() {
-        NSWorkspace.shared.open([VPNRunner.shared.logFile],
-            withApplicationAt: URL(fileURLWithPath: "/System/Applications/Utilities/Console.app"),
-            configuration: NSWorkspace.OpenConfiguration())
+    func save() {
+        let known = Set(MCPOp.allCases.map(\.rawValue))
+        close(checkedTools + record.access.tools.filter { !known.contains($0) })
+    }
+
+    func cancel() { close(nil) }
+
+    private func close(_ tools: [String]?) {
+        guard let done = onClose else { return }
+        onClose = nil
+        if let parent = window.sheetParent { parent.endSheet(window) } else { window.orderOut(nil) }
+        done(tools)
     }
 }
 
 // Safe indexing helper.
 extension Array {
     subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil }
+}
+
+/// The "?" popover of every help button, in Settings and its sheets. A second click on
+/// the same button closes it.
+func showHelpPopover(_ message: String, from sender: NSButton, store: inout NSPopover?) {
+    if let p = store, p.isShown { p.close(); return }
+    let text = NSTextField(wrappingLabelWithString: message)
+    text.isSelectable = false
+    text.translatesAutoresizingMaskIntoConstraints = false
+    text.preferredMaxLayoutWidth = 300
+    text.widthAnchor.constraint(equalToConstant: 300).isActive = true
+    let container = NSView()
+    container.addSubview(text)
+    NSLayoutConstraint.activate([
+        text.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+        text.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+        text.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
+        text.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -12),
+    ])
+    let vc = NSViewController()
+    vc.view = container
+    let popover = NSPopover()
+    popover.behavior = .transient
+    popover.contentViewController = vc
+    store = popover
+    popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .maxY)
 }

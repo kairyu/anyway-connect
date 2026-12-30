@@ -9,6 +9,10 @@
 #   /usr/local/sbin/anyway-root-helper.sh          the only sudo-granted entry point
 #   /usr/local/libexec/anyway-connect/route-wrapper.sh
 #   /usr/local/libexec/anyway-connect/vpnc-script  a root-owned copy
+#   /usr/local/libexec/anyway-connect/anyway-dnsroute
+#                                                  the DNS forwarder, from the built
+#                                                  app (APP_BUNDLE, default
+#                                                  AnywayConnect.app next to scripts/)
 #   /etc/sudoers.d/anyway-connect                  NOPASSWD for the helper only
 #
 # Why a root-owned COPY of vpnc-script: it is executed as root on every
@@ -54,6 +58,18 @@ install -d -o root -g wheel -m 0755 "$LIBEXEC"
 install -o root -g wheel -m 0755 "$SRC_DIR/route-wrapper.sh"      "$LIBEXEC/route-wrapper.sh"
 install -o root -g wheel -m 0755 "$VPNC_SRC"                       "$LIBEXEC/vpnc-script"
 install -o root -g wheel -m 0755 "$SRC_DIR/anyway-root-helper.sh"  "$PREFIX_SBIN/anyway-root-helper.sh"
+# The forwarder is a compiled, signed binary, so it comes from a built app rather
+# than from scripts/. Without it Exclude tunnels still work, but listed domains are
+# only looked up at connect time and Include mode is refused.
+DNSROUTE_SRC="${APP_BUNDLE:-$SRC_DIR/../AnywayConnect.app}/Contents/MacOS/anyway-dnsroute"
+INSTALLED_DNSROUTE=""
+if [ -f "$DNSROUTE_SRC" ]; then
+    install -o root -g wheel -m 0755 "$DNSROUTE_SRC" "$LIBEXEC/anyway-dnsroute"
+    INSTALLED_DNSROUTE="$LIBEXEC/anyway-dnsroute"
+else
+    echo "  DNS forwarder not found at $DNSROUTE_SRC (build with ./build-app.sh, or set"
+    echo "  APP_BUNDLE): domain routing and Include mode will be unavailable"
+fi
 
 # --- sudoers rule, generated for the invoking user ---------------------------
 # Written to a temp file and validated with visudo before being moved into
@@ -76,7 +92,8 @@ fi
 
 echo
 echo "Installed:"
-ls -l "$PREFIX_SBIN/anyway-root-helper.sh" "$LIBEXEC/route-wrapper.sh" "$LIBEXEC/vpnc-script" "$SUDOERS"
+ls -l "$PREFIX_SBIN/anyway-root-helper.sh" "$LIBEXEC/route-wrapper.sh" "$LIBEXEC/vpnc-script" \
+    ${INSTALLED_DNSROUTE:+"$INSTALLED_DNSROUTE"} "$SUDOERS"
 echo
 echo "Verifying the helper accepts a no-op and rejects tampering vectors..."
 if sudo -n -u root "$PREFIX_SBIN/anyway-root-helper.sh" 2>&1 | grep -q "unknown subcommand"; then

@@ -13,7 +13,7 @@ enum SupportFileRefresh {
     struct Snapshot: Equatable {
         /// Both support files present and root-owned.
         var filesInstalled: Bool
-        /// Installed support files byte-identical to the bundled ones.
+        /// Installed support files match the bundled ones (PrivilegedInstaller.supportFilesMatchBundle).
         var filesMatch: Bool
         /// The daemon is registered and approved.
         var daemonEnabled: Bool
@@ -126,7 +126,7 @@ enum SupportFileRefresh {
     }
 
     private static let scriptsDescription =
-        "the route and DNS scripts in /usr/local/libexec/anyway-connect"
+        "the route and DNS scripts and the DNS forwarder in /usr/local/libexec/anyway-connect"
 
     /// The glue, owned by AppDelegate. Everything it touches is injected, so the harness
     /// drives it with a stub snapshot, a counter and a throwaway defaults suite.

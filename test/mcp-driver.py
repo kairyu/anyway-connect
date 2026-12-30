@@ -14,6 +14,7 @@ can never run a copy that carries the production identity.
 
 Python 3.9 compatible (the /usr/bin/python3 that macOS ships).
 """
+import datetime
 import json
 import os
 import select
@@ -30,7 +31,12 @@ MODERN = "2026-07-28"
 META_V = "io.modelcontextprotocol/protocolVersion"
 META_C = "io.modelcontextprotocol/clientCapabilities"
 META_S = "io.modelcontextprotocol/serverInfo"
-TOOLS = ["get_status", "list_endpoints", "switch_profile", "connect", "disconnect", "refresh_public_ip", "get_logs"]
+TOOLS = ["get_status", "list_endpoints", "switch_profile", "connect", "disconnect", "refresh_public_ip", "get_logs",
+         "get_routing", "add_routing_entries", "remove_routing_entries", "set_routing_mode", "set_local_vpn_proxy",
+         "get_proxy_rules", "add_proxy_rules", "remove_proxy_rules", "move_proxy_rule", "set_proxy_default_action"]
+ROUTING_WRITES = ["add_routing_entries", "remove_routing_entries", "set_routing_mode", "set_local_vpn_proxy"]
+# Proxy rule writes never touch the tunnel: no live_update, answered at once.
+PROXY_RULE_WRITES = ["add_proxy_rules", "remove_proxy_rules", "move_proxy_rule", "set_proxy_default_action"]
 ANNOTATIONS = {
     "get_status":        (True, False, True, False),
     "list_endpoints":    (True, False, True, False),
@@ -39,11 +45,34 @@ ANNOTATIONS = {
     "disconnect":        (False, True, True, False),
     "refresh_public_ip": (True, False, True, True),
     "get_logs":          (True, False, True, False),
+    "get_routing":            (True, False, True, False),
+    "add_routing_entries":    (False, False, True, False),
+    "remove_routing_entries": (False, True, True, False),
+    "set_routing_mode":       (False, True, True, False),
+    "set_local_vpn_proxy":    (False, False, True, False),
+    "get_proxy_rules":          (True, False, True, False),
+    "add_proxy_rules":          (False, False, True, False),
+    "remove_proxy_rules":       (False, True, True, False),
+    "move_proxy_rule":          (False, False, True, False),
+    "set_proxy_default_action": (False, True, True, False),
+}
+# Each tool's permission category (plan D1); tools/list carries it in _meta and in the
+# description's last sentence.
+META_CATEGORY = "me.kairyu.anywayconnect/category"
+CATEGORIES = {
+    "get_status": "read", "list_endpoints": "read", "get_routing": "read", "get_logs": "read",
+    "switch_profile": "settings", "add_routing_entries": "settings", "remove_routing_entries": "settings",
+    "set_routing_mode": "settings", "set_local_vpn_proxy": "settings", "refresh_public_ip": "settings",
+    "connect": "control", "disconnect": "control",
+    "get_proxy_rules": "read", "add_proxy_rules": "settings", "remove_proxy_rules": "settings",
+    "move_proxy_rule": "settings", "set_proxy_default_action": "settings",
 }
 UNSIGNED = "isn't signed with a Developer ID"
 TURNED_ON = "is turned on"
 
 
+INACTIVE_HINT = "uses Include mode, so its Exclude list has no effect until the profile is switched to Exclude mode"
+UNCHANGED = "This call changed nothing, so it sent nothing to the connected VPN."
 def ok(cond, what):
     global PASS, FAIL
     if cond:
@@ -252,7 +281,7 @@ def schema_ok(value, schema, path="$"):
 def check_tools_list(resp, modern):
     r = resp.get("result") or {}
     tools = r.get("tools") or []
-    ok([t.get("name") for t in tools] == TOOLS, "tools/list names the seven tools in order")
+    ok([t.get("name") for t in tools] == TOOLS, "tools/list names the seventeen tools in order")
     for t in tools:
         n = t.get("name")
         for key in ("inputSchema", "outputSchema"):
@@ -264,6 +293,10 @@ def check_tools_list(resp, modern):
         ok(got == ANNOTATIONS.get(n), "%s annotations %r" % (n, got))
         ok(isinstance(t.get("title"), str) and isinstance(t.get("description"), str),
            "%s has a title and description" % n)
+        meta = t.get("_meta") or {}
+        ok(meta == {META_CATEGORY: CATEGORIES.get(n)}, "%s _meta category %r" % (n, meta.get(META_CATEGORY)))
+        ok((t.get("description") or "").endswith(" AnywayConnect permission: %s." % CATEGORIES.get(n)),
+           "%s description ends with its permission sentence" % n)
     by = {t.get("name"): t for t in tools}
     sp = by.get("switch_profile") or {}
     ins = sp.get("inputSchema") or {}
@@ -287,7 +320,88 @@ def check_tools_list(resp, modern):
        and ph.get("additionalProperties") is False
        and (php.get("method") or {}).get("enum") == ["daemon", "root_helper", "none"],
        "get_status outputSchema: privileged_helper is {method daemon|root_helper|none, ready, detail?}")
+    for n in ("get_status", "refresh_public_ip"):
+        os_ = (by.get(n) or {}).get("outputSchema") or {}
+        pi = (os_.get("properties") or {}).get("public_ips") or {}
+        ok(set((pi.get("properties") or {}).keys()) == {"direct", "vpn"} and "public_ips" not in (os_.get("required") or []),
+           "%s outputSchema: optional public_ips {direct, vpn}" % n)
     ok("root_helper_installed" not in json.dumps(tools), "tools/list has no root_helper_installed")
+    for n in ("add_routing_entries", "remove_routing_entries"):
+        ins = (by.get(n) or {}).get("inputSchema") or {}
+        props = ins.get("properties") or {}
+        e = props.get("entries") or {}
+        ok(sorted(props.keys()) == ["entries", "mode", "profile"] and ins.get("required") == ["entries"]
+           and (e.get("type"), e.get("minItems"), e.get("maxItems")) == ("array", 1, 20)
+           and (e.get("items") or {}).get("maxLength") == 255
+           and (props.get("mode") or {}).get("enum") == ["exclude", "include"]
+           and (props.get("profile") or {}).get("maxLength") == 200,
+           "%s inputSchema: entries 1-20 strings of at most 255, optional mode exclude|include, optional profile" % n)
+    gr = (by.get("get_routing") or {}).get("inputSchema") or {}
+    ok(sorted((gr.get("properties") or {}).keys()) == ["include_server_routes", "include_session_routes", "profile"]
+       and gr.get("required") == [],
+       "get_routing inputSchema: optional profile, include_server_routes and include_session_routes")
+    sm = (by.get("set_routing_mode") or {}).get("inputSchema") or {}
+    ok(sm.get("required") == ["mode"] and ((sm.get("properties") or {}).get("mode") or {}).get("enum") == ["exclude", "include"],
+       "set_routing_mode inputSchema: required mode exclude|include")
+    gl = (by.get("get_logs") or {}).get("inputSchema") or {}
+    src = (gl.get("properties") or {}).get("source") or {}
+    ses = (gl.get("properties") or {}).get("session") or {}
+    ok(sorted((gl.get("properties") or {}).keys()) == ["lines", "session", "source"] and gl.get("required") == []
+       and src.get("enum") == ["connection", "helper", "helper_previous"] and src.get("default") == "connection"
+       and ses.get("type") == "string" and ses.get("default") == "current",
+       "get_logs inputSchema: optional lines, source connection|helper|helper_previous (default connection) "
+       "and session (default current)")
+    ok("deprecated" in (by.get("get_logs") or {}).get("description", ""),
+       "get_logs description says helper_previous is deprecated")
+    ok("privileged helper" in (by.get("get_logs") or {}).get("description", ""),
+       "get_logs description names the privileged helper's log")
+    sx = (by.get("set_local_vpn_proxy") or {}).get("inputSchema") or {}
+    ok(sx.get("required") == ["enabled"] and ((sx.get("properties") or {}).get("enabled") or {}).get("type") == "boolean",
+       "set_local_vpn_proxy inputSchema: required boolean enabled")
+    gp = (by.get("get_proxy_rules") or {}).get("inputSchema") or {}
+    ok(list((gp.get("properties") or {}).keys()) == ["profile"] and gp.get("required") == [],
+       "get_proxy_rules inputSchema: optional profile only")
+    ap = (by.get("add_proxy_rules") or {}).get("inputSchema") or {}
+    rl = (ap.get("properties") or {}).get("rules") or {}
+    it = rl.get("items") or {}
+    ok(sorted((ap.get("properties") or {}).keys()) == ["profile", "rules"] and ap.get("required") == ["rules"]
+       and (rl.get("type"), rl.get("minItems"), rl.get("maxItems")) == ("array", 1, 20)
+       and it.get("required") == ["pattern", "action"] and it.get("additionalProperties") is False
+       and ((it.get("properties") or {}).get("pattern") or {}).get("maxLength") == 255
+       and ((it.get("properties") or {}).get("action") or {}).get("enum") == ["proxy", "direct"],
+       "add_proxy_rules inputSchema: rules 1-20 objects of exactly {pattern (<=255), action proxy|direct}")
+    rp = (by.get("remove_proxy_rules") or {}).get("inputSchema") or {}
+    pt = (rp.get("properties") or {}).get("patterns") or {}
+    ok(sorted((rp.get("properties") or {}).keys()) == ["patterns", "profile"] and rp.get("required") == ["patterns"]
+       and (pt.get("type"), pt.get("minItems"), pt.get("maxItems")) == ("array", 1, 20)
+       and (pt.get("items") or {}).get("maxLength") == 255,
+       "remove_proxy_rules inputSchema: patterns 1-20 strings of at most 255")
+    mp = (by.get("move_proxy_rule") or {}).get("inputSchema") or {}
+    to = (mp.get("properties") or {}).get("to") or {}
+    ok(sorted((mp.get("properties") or {}).keys()) == ["pattern", "profile", "to"] and mp.get("required") == ["pattern", "to"]
+       and (to.get("type"), to.get("minimum"), to.get("maximum")) == ("integer", 0, 511),
+       "move_proxy_rule inputSchema: pattern and to (integer 0-511)")
+    sd = (by.get("set_proxy_default_action") or {}).get("inputSchema") or {}
+    ok(sd.get("required") == ["action"] and ((sd.get("properties") or {}).get("action") or {}).get("enum") == ["proxy", "direct"],
+       "set_proxy_default_action inputSchema: required action proxy|direct")
+    for n in ["get_proxy_rules"] + PROXY_RULE_WRITES:
+        props = ((by.get(n) or {}).get("outputSchema") or {}).get("properties") or {}
+        ok("live_update" not in props and "rules" in props, "%s outputSchema: rules, no live_update" % n)
+    gro = ((by.get("get_routing") or {}).get("outputSchema") or {}).get("properties") or {}
+    ok("rules" not in gro and sorted(((gro.get("local_proxy") or {}).get("properties") or {}).keys()) == ["enabled", "port"],
+       "get_routing outputSchema: local_proxy {enabled, port}, no rules")
+    sro = gro.get("session_routes") or {}
+    sre = ((sro.get("properties") or {}).get("entries") or {}).get("items") or {}
+    ok(sorted(sre.get("required") or []) == ["added", "added_source", "destination", "last_answer", "owner", "path", "state"]
+       and ((sre.get("properties") or {}).get("added") or {}).get("type") == ["string", "null"]
+       and "ISO 8601" in (((sre.get("properties") or {}).get("last_answer") or {}).get("description") or ""),
+       "get_routing outputSchema: session_routes entries with added and last_answer, ISO 8601 or null")
+    for n in ["get_routing"] + ROUTING_WRITES:
+        lu = (((by.get(n) or {}).get("outputSchema") or {}).get("properties") or {}).get("live_update") or {}
+        st = (lu.get("properties") or {}).get("state") or {}
+        ok(st.get("enum") == ["not_connected", "pending", "applied", "up_to_date", "needs_reconnect", "refused", "other_profile"]
+           and "reconnect_required" in (lu.get("required") or []),
+           "%s outputSchema: live_update with its seven states and reconnect_required" % n)
     if modern:
         ok(r.get("resultType") == "complete" and r.get("ttlMs") == 3600000 and r.get("cacheScope") == "private",
            "modern tools/list carries resultType, ttlMs 3600000, cacheScope private")
@@ -319,6 +433,9 @@ def protocol(helper_path):
     ok(si.get("name") == "anyway-connect" and si.get("title") == "AnywayConnect" and si.get("version") == "0.0.0",
        "serverInfo name/title, version 0.0.0 for a bare copy: %r" % si)
     ok("browser" in res.get("instructions", ""), "instructions mention the browser sign-in")
+    ins = res.get("instructions", "")
+    ok(all(x in ins for x in ("permission level", "Read only", "Read and change settings", "Full control", "Custom")),
+       "instructions mention the permission levels")
     for v in ("2024-11-05", MODERN):
         r = h.request("initialize", {"protocolVersion": v, "capabilities": {}, "clientInfo": {"name": "d", "version": "1"}})
         ok((r.get("result") or {}).get("protocolVersion") == "2025-11-25", "initialize %s answered with 2025-11-25" % v)
@@ -330,7 +447,14 @@ def protocol(helper_path):
     for name, args in [("get_status", {}), ("list_endpoints", {}),
                        ("switch_profile", {"profile": "__mcp_proto_no_such_profile__"}),
                        ("connect", {"endpoint": "__mcp_proto_no_such_endpoint__"}),
-                       ("disconnect", {}), ("refresh_public_ip", {}), ("get_logs", {"lines": 5})]:
+                       ("disconnect", {}), ("refresh_public_ip", {}), ("get_logs", {"lines": 5}),
+                       ("get_routing", {}), ("add_routing_entries", {"entries": ["github.com"]}),
+                       ("remove_routing_entries", {"entries": ["github.com"], "mode": "include"}),
+                       ("set_routing_mode", {"mode": "include"}), ("set_local_vpn_proxy", {"enabled": False}),
+                       ("get_proxy_rules", {}), ("add_proxy_rules", {"rules": [{"pattern": "a.example", "action": "proxy"}]}),
+                       ("remove_proxy_rules", {"patterns": ["a.example"]}),
+                       ("move_proxy_rule", {"pattern": "a.example", "to": 0}),
+                       ("set_proxy_default_action", {"action": "direct"})]:
         r = h.request("tools/call", {"name": name, "arguments": args})
         ok(is_error_result(r) and UNSIGNED in tool_text(r), "tools/call %s -> isError 'isn't signed' (fail closed)" % name)
     r = h.request("tools/call", {"name": "get_status"})
@@ -429,13 +553,57 @@ def protocol(helper_path):
             ("connect", {"endpoint": 5}, "endpoint"),
             ("get_logs", {"lines": 0}, "lines"), ("get_logs", {"lines": 501}, "lines"),
             ("get_logs", {"lines": "5"}, "lines"), ("get_logs", {"lines": True}, "lines"),
+            ("get_logs", {"source": "both"}, "source"), ("get_logs", {"source": 5}, "source"),
+            ("get_logs", {"source": None}, "source"), ("get_logs", {"source": "Helper"}, "source"),
+            ("get_logs", {"source": "helper", "lines": 0}, "lines"),
+            ("get_logs", {"session": "3"}, "session"), ("get_logs", {"session": "previous"}, "session"),
+            ("get_logs", {"session": 3}, "session"), ("get_logs", {"session": None}, "session"),
+            ("get_logs", {"source": "helper_previous", "session": "2"}, "session"),
             ("get_status", {"x": 1}, "x"), ("connect", {"endpoint": "a", "extra": 1}, "extra"),
             ("switch_profile", {}, "profile"), ("switch_profile", {"profile": ""}, "profile"),
             ("switch_profile", {"profile": 5}, "profile"), ("switch_profile", {"profile": None}, "profile"),
             ("switch_profile", {"profile": ["Work"]}, "profile"), ("switch_profile", {"profile": "x" * 201}, "profile"),
             ("switch_profile", {"profile": "a\u0007"}, "profile"),
             ("switch_profile", {"profile": "Work", "extra": 1}, "extra"),
-            ("switch_profile", {"name": "Work"}, "name")]:
+            ("switch_profile", {"name": "Work"}, "name"),
+            ("get_routing", {"profile": ""}, "profile"), ("get_routing", {"include_server_routes": 1}, "include_server_routes"),
+            ("get_routing", {"include_server_routes": "yes"}, "include_server_routes"), ("get_routing", {"mode": "include"}, "mode"),
+            ("get_routing", {"include_session_routes": "yes"}, "include_session_routes"),
+            ("add_routing_entries", {}, "entries"), ("add_routing_entries", {"entries": []}, "entries"),
+            ("add_routing_entries", {"entries": "github.com"}, "entries"),
+            ("add_routing_entries", {"entries": ["a.example"] * 21}, "entries"),
+            ("add_routing_entries", {"entries": [""]}, "entries"), ("add_routing_entries", {"entries": [5]}, "entries"),
+            ("add_routing_entries", {"entries": ["x" * 256]}, "entries"),
+            ("add_routing_entries", {"entries": ["a.example\n"]}, "entries"),
+            ("add_routing_entries", {"entries": ["a.example"], "mode": "proxy"}, "mode"),
+            ("add_routing_entries", {"entries": ["a.example"], "enabled": True}, "enabled"),
+            ("remove_routing_entries", {"entries": None}, "entries"),
+            ("remove_routing_entries", {"entries": ["a.example"], "profile": 5}, "profile"),
+            ("set_routing_mode", {}, "mode"), ("set_routing_mode", {"mode": "both"}, "mode"),
+            ("set_routing_mode", {"mode": "include", "entries": ["a"]}, "entries"),
+            ("set_local_vpn_proxy", {}, "enabled"), ("set_local_vpn_proxy", {"enabled": 1}, "enabled"),
+            ("set_local_vpn_proxy", {"enabled": "on"}, "enabled"), ("set_local_vpn_proxy", {"enabled": None}, "enabled"),
+            ("get_proxy_rules", {"mode": "include"}, "mode"), ("get_proxy_rules", {"profile": ""}, "profile"),
+            ("add_proxy_rules", {}, "rules"), ("add_proxy_rules", {"rules": []}, "rules"),
+            ("add_proxy_rules", {"rules": ["a.example"]}, "rules"),
+            ("add_proxy_rules", {"rules": [{"pattern": "a.example", "action": "proxy"}] * 21}, "rules"),
+            ("add_proxy_rules", {"rules": [{"pattern": "a.example"}]}, "rules"),
+            ("add_proxy_rules", {"rules": [{"pattern": "a.example", "action": "proxy", "x": 1}]}, "rules"),
+            ("add_proxy_rules", {"rules": [{"pattern": "", "action": "proxy"}]}, "rules"),
+            ("add_proxy_rules", {"rules": [{"pattern": "x" * 256, "action": "proxy"}]}, "rules"),
+            ("add_proxy_rules", {"rules": [{"pattern": "a.example\n", "action": "proxy"}]}, "rules"),
+            ("add_proxy_rules", {"rules": [{"pattern": "a.example", "action": "vpn"}]}, "action"),
+            ("add_proxy_rules", {"entries": ["a.example"]}, "entries"),
+            ("remove_proxy_rules", {}, "patterns"), ("remove_proxy_rules", {"patterns": "a.example"}, "patterns"),
+            ("remove_proxy_rules", {"patterns": [5]}, "patterns"), ("remove_proxy_rules", {"patterns": [""]}, "patterns"),
+            ("move_proxy_rule", {"to": 0}, "pattern"), ("move_proxy_rule", {"pattern": "a.example"}, "to"),
+            ("move_proxy_rule", {"pattern": "a.example", "to": -1}, "to"),
+            ("move_proxy_rule", {"pattern": "a.example", "to": 512}, "to"),
+            ("move_proxy_rule", {"pattern": "a.example", "to": "1"}, "to"),
+            ("move_proxy_rule", {"pattern": "a.example", "to": 1.5}, "to"),
+            ("move_proxy_rule", {"pattern": "a.example", "to": True}, "to"),
+            ("set_proxy_default_action", {}, "action"), ("set_proxy_default_action", {"action": "DIRECT"}, "action"),
+            ("set_proxy_default_action", {"action": "direct", "enabled": True}, "enabled")]:
         r = h.request("tools/call", {"name": name, "arguments": args})
         ok(is_error_result(r) and ("'%s'" % field) in tool_text(r) and UNSIGNED not in tool_text(r),
            "%s %s -> isError naming '%s'" % (name, json.dumps(args)[:40], field))
@@ -446,6 +614,8 @@ def protocol(helper_path):
     ok(is_error_result(r) and UNSIGNED in tool_text(r), "a 200-character endpoint passes validation")
     r = h.request("tools/call", {"name": "switch_profile", "arguments": {"profile": "x" * 200}})
     ok(is_error_result(r) and UNSIGNED in tool_text(r), "a 200-character profile passes validation")
+    r = h.request("tools/call", {"name": "add_routing_entries", "arguments": {"entries": ["x" * 255] * 20, "profile": "x" * 200}})
+    ok(is_error_result(r) and UNSIGNED in tool_text(r), "20 entries of 255 characters pass the wire check")
 
     # Oversized line, then still alive.
     h.send_raw(b'{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":"' + b"a" * 70000 + b'"}}\n')
@@ -567,12 +737,14 @@ class E2E:
         self.suite_a(h)
         self.suite_b(h)
         self.suite_legacy(h)
+        self.suite_routing()
         self.suite_modern()
         self.suite_d()
         self.suite_e()
         self.suite_f()
         self.suite_g()
         self.suite_h()
+        self.suite_p()
         print("--- I: security, updated code and the rate limit, through the approved launcher ---")
         self.suite_security()
         self.suite_updated_rate()
@@ -683,13 +855,19 @@ class E2E:
 
     TOOL_CALLS = [("get_status", {}), ("list_endpoints", {}), ("switch_profile", {"profile": "Home"}),
                   ("connect", {"endpoint": "office"}), ("disconnect", {}), ("refresh_public_ip", {}),
-                  ("get_logs", {"lines": 5})]
+                  ("get_logs", {"lines": 5}), ("get_routing", {}), ("add_routing_entries", {"entries": ["gated.example"]}),
+                  ("remove_routing_entries", {"entries": ["corp.example"]}), ("set_routing_mode", {"mode": "exclude"}),
+                  ("set_local_vpn_proxy", {"enabled": True}), ("get_proxy_rules", {}),
+                  ("add_proxy_rules", {"rules": [{"pattern": "gated.example", "action": "proxy"}]}),
+                  ("remove_proxy_rules", {"patterns": ["corp.example"]}),
+                  ("move_proxy_rule", {"pattern": "corp.example", "to": 0}),
+                  ("set_proxy_default_action", {"action": "proxy"})]
 
     def declined_text(self, name):
         today = time.strftime("%Y-%m-%d", time.gmtime())
-        return ("AnywayConnect is set to not allow \u201c%s\u201d (answered Don't Allow on %s). To change this, "
-                "open AnywayConnect's Settings \u25b8 AI Assistants, remove \u201c%s\u201d from the list, and call "
-                "this tool again to be asked again." % (name, today, name))
+        return ("AnywayConnect is set to not allow \u201c%s\u201d (Not allowed since %s). To change this, "
+                "open AnywayConnect's Settings \u25b8 AI Assistants and choose an access level for \u201c%s\u201d, "
+                "then call this tool again." % (name, today, name))
 
     # ── A ──
     def suite_a(self, h):
@@ -758,13 +936,461 @@ class E2E:
             r, dt = self.gated(hp, name, args)
             ok(is_error_result(r) and tool_text(r).startswith("Waiting for approval in AnywayConnect") and 2.9 <= dt <= 4.5,
                "unapproved host: %s -> approval_pending after %.2f s" % (name, dt))
-        ok(len(self.asks("key=%s " % kp)) == 1, "one ask for launcher-p across all seven calls")
+        ok(len(self.asks("key=%s " % kp)) == 1, "one ask for launcher-p across all %d calls" % len(self.TOOL_CALLS))
         self.ctl("answer decline")
         added = self.log_text(size0)
         ok("stub: " not in added and "MCP: action" not in added,
-           "none of the 14 gated calls ran: no 'stub: ' or 'MCP: action' line was logged")
+           "none of the %d gated calls ran: no 'stub: ' or 'MCP: action' line was logged" % (2 * len(self.TOOL_CALLS)))
         hb.close()
         hp.close()
+        self.suite_decide(kb)
+
+    # ── D2 ──
+    def suite_decide(self, kb):
+        print("--- D2: a stored level changed in place (Settings' Access popup), no restart ---")
+        self.ctl("mode hold")
+        pid0 = self.host_pid
+        hb = self.spawn("launcher-b")
+        n = len(self.asks())
+        want = self.declined_text("launcher-b")
+        r, _ = self.gated(hb, "get_status")
+        ok(is_error_result(r) and tool_text(r) == want, "launcher-b is declined (from D)")
+        ok("choose an access level for \u201clauncher-b\u201d" in want,
+           "the declined error points at changing the level in place, not at removing it")
+        self.ctl("decide %s allow" % kb)
+        r, dt = self.gated(hb, "get_status")
+        ok((r.get("result") or {}).get("isError") is False and dt < 1.0,
+           "after Allow: the same helper's next call succeeds at once (%.2f s)" % dt)
+        r, _ = self.gated(hb, "get_routing")
+        ok((r.get("result") or {}).get("isError") is False, "and the routing tools are allowed too")
+        ok(len(self.asks()) == n, "nothing was asked")
+        rec = [x for x in (self.store() or {}).get("hosts", []) if x.get("key") == kb]
+        ok(len(rec) == 1 and rec[0].get("decision") == "allowed" and rec[0].get("kind") == "signed"
+           and rec[0].get("requirement"), "the store holds the changed answer with its signature requirement")
+        self.ctl("decide %s decline" % kb)
+        r, dt = self.gated(hb, "get_status")
+        ok(is_error_result(r) and tool_text(r) == want and dt < 1.0,
+           "after Don't Allow: the next call is declined at once (%.2f s)" % dt)
+        r, _ = self.gated(hb, "add_routing_entries", {"entries": ["decline.example"]})
+        ok(is_error_result(r) and tool_text(r) == want, "a routing write from it is declined too")
+        rec = [x for x in (self.store() or {}).get("hosts", []) if x.get("key") == kb]
+        ok(len(rec) == 1 and rec[0].get("decision") == "declined", "the store holds the decline again")
+        ok(self.host_pid == pid0 and ps_field(pid0, "pid"), "the host was never restarted")
+        ok(len([l for l in self.log_text().splitlines() if "approval %s changed to" % kb in l]) == 2,
+           "the host logged both changes ('approval <key> changed to … in Settings')")
+        hb.close()
+
+    # ── P ──
+    LEVEL_NAMES = {"not_allowed": "Not allowed", "read_only": "Read only",
+                   "read_and_settings": "Read and change settings", "full_control": "Full control", "custom": "Custom"}
+    CATEGORY_NAMES = {"read": ("Read", "Read only"), "settings": ("Change settings", "Read and change settings"),
+                      "control": ("Control", "Full control")}
+
+    def permission_text(self, name, level, tool, reason):
+        cat, needed = self.CATEGORY_NAMES[CATEGORIES[tool]]
+        return ("\u201c%s\u201d is set to %s in AnywayConnect, and %s is a %s tool. %s To allow it, set "
+                "\u201c%s\u201d to %s, or to Custom with %s checked, in AnywayConnect's Settings \u25b8 AI Assistants, "
+                "then call this tool again." % (name, self.LEVEL_NAMES[level], tool, cat, reason, name, needed, tool))
+
+    DENIED = "The user denied this call."
+    UNANSWERED = "The request was not answered."
+    LEVEL_CHOSEN = "That level was just chosen in AnywayConnect."
+
+    def escalations(self, key, tool=""):
+        return [l for l in self.log_text().splitlines()
+                if ("stub-prompt: escalate key=%s tool=%s" % (key, tool)) in l]
+
+    def permissions(self):
+        try:
+            with open(os.path.join(os.path.dirname(self.a["store"]), "mcp-permissions.json")) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def permission_record(self, key):
+        recs = [c for c in (self.permissions() or {}).get("clients", []) if c.get("key") == key]
+        return recs[0] if len(recs) == 1 else None
+
+    def suite_p(self):
+        print("--- P: permission levels: out-of-level prompts, cooldown, Always Allow, level chosen at first use ---")
+        self.ctl("mode hold", "escalate hold")
+        kp = self.key(self.LAUNCH_ID + "p")
+        self.ctl("decide %s read_only" % kp)
+        ok(any(("approval %s changed to read_only in Settings" % kp) in l for l in self.log_text().splitlines()),
+           "decide read_only logged 'approval <key> changed to read_only in Settings'")
+        rec = self.permission_record(kp)
+        ok(rec is not None and rec.get("level") == "read_only" and rec.get("tools") == [],
+           "mcp-permissions.json holds launcher-p as read_only with no tools")
+        ok(not [x for x in (self.store() or {}).get("hosts", []) if x.get("key") == kp],
+           "approved-hosts.json (the v1 mirror) no longer lists the Read only client")
+        n_ask = len(self.asks())
+        hp = self.spawn("launcher-p")
+        names = list(self.tools)
+        ok(names == list(CATEGORIES) or sorted(names) == sorted(CATEGORIES),
+           "tools/list for a Read only client still names all seventeen tools (unfiltered)")
+        ok(all((self.tools[n].get("_meta") or {}).get(META_CATEGORY) == CATEGORIES[n] for n in names),
+           "and each tool carries its _meta category")
+        r, _ = self.gated(hp, "get_status")
+        ok((r.get("result") or {}).get("isError") is False, "Read only: get_status succeeds")
+        ok(not self.escalations(kp) and len(self.asks()) == n_ask, "and nothing was asked")
+        r, _ = self.gated(hp, "get_proxy_rules")
+        ok((r.get("result") or {}).get("isError") is False, "Read only: get_proxy_rules succeeds")
+        ok(not self.escalations(kp), "and asks nothing")
+        self.ctl("escalate deny")
+        r, _ = self.gated(hp, "add_proxy_rules", {"rules": [{"pattern": "perm-proxy.example", "action": "proxy"}]})
+        ok(is_error_result(r) and tool_text(r) == self.permission_text("launcher-p", "read_only", "add_proxy_rules", self.DENIED),
+           "Read only: add_proxy_rules escalates; Deny -> permission_required, exact text")
+        ok(len(self.escalations(kp, "add_proxy_rules")) == 1 and "perm-proxy.example" not in self.log_text(),
+           "one escalation about add_proxy_rules, and the rule never reached the stub")
+
+        tool = "add_routing_entries"
+        # Allow once: the waiting call runs, the next call asks again.
+        self.ctl("escalate once")
+        r, _ = self.gated(hp, tool, {"entries": ["perm-once.example"]})
+        ok((r.get("result") or {}).get("isError") is False, "out-of-level %s, Allow Once -> that call succeeds" % tool)
+        e = self.escalations(kp, tool)
+        ok(len(e) == 1, "one escalation asked, naming the tool (stub-prompt: escalate key=… tool=%s)" % tool)
+        if e:
+            print("    host.log: " + e[0].split("stub-prompt: ", 1)[-1])
+        # Deny: permission_required, exact text.
+        self.ctl("escalate deny")
+        r, _ = self.gated(hp, tool, {"entries": ["perm-deny.example"]})
+        want = self.permission_text("launcher-p", "read_only", tool, self.DENIED)
+        print("    denied: " + tool_text(r))
+        ok(is_error_result(r) and tool_text(r) == want, "the next call asks again; Deny -> permission_required, exact text")
+        ok(len(self.escalations(kp, tool)) == 2, "Allow Once did not carry over: a second escalation was asked")
+        # Immediate retry: cooldown, no new ask.
+        r, dt = self.gated(hp, tool, {"entries": ["perm-deny.example"]})
+        t = tool_text(r)
+        print("    rate-limited: " + t)
+        secs = [w for w in ("1", "2") if
+                t == self.permission_text("launcher-p", "read_only", tool,
+                                          "AnywayConnect asked about this tool less than a minute ago "
+                                          "and won't ask again for %s s." % w)]
+        ok(is_error_result(r) and len(secs) == 1 and dt < 1.0,
+           "an immediate retry -> permission_required with the cooldown text (%s s left, %.2f s)" % (secs, dt))
+        ok(len(self.escalations(kp, tool)) == 2, "the rate-limited call raised no new 'stub-prompt: escalate' line")
+        # After the 2 s cooldown: asks again; unanswered.
+        time.sleep(2.2)
+        self.ctl("escalate unanswered")
+        r, _ = self.gated(hp, tool, {"entries": ["perm-unanswered.example"]})
+        ok(is_error_result(r) and tool_text(r) == self.permission_text("launcher-p", "read_only", tool, self.UNANSWERED),
+           "after the cooldown it asks again; unanswered -> permission_required (not answered)")
+        ok(len(self.escalations(kp, tool)) == 3, "a third escalation was asked after the cooldown")
+        # Always allow: Custom = read tools + the tool, the mirror drops it, next call asks nothing.
+        time.sleep(2.2)
+        self.ctl("escalate always")
+        r, _ = self.gated(hp, tool, {"entries": ["perm-always.example"]})
+        ok((r.get("result") or {}).get("isError") is False, "Always Allow This Tool -> the call succeeds")
+        ok(len(self.escalations(kp, tool)) == 4, "a fourth escalation was asked")
+        rec = self.permission_record(kp)
+        reads = sorted(n for n, c in CATEGORIES.items() if c == "read")
+        print("    mcp-permissions.json: level=%s tools=%s" % ((rec or {}).get("level"), (rec or {}).get("tools")))
+        ok(rec is not None and rec.get("level") == "custom" and sorted(rec.get("tools") or []) == sorted(reads + [tool]),
+           "mcp-permissions.json: launcher-p is Custom with the read tools plus %s" % tool)
+        ok(not [x for x in (self.store() or {}).get("hosts", []) if x.get("key") == kp],
+           "approved-hosts.json does not list the Custom client")
+        self.ctl("escalate deny")
+        r, _ = self.gated(hp, tool, {"entries": ["perm-after.example"]})
+        ok((r.get("result") or {}).get("isError") is False and len(self.escalations(kp, tool)) == 4,
+           "the next %s call succeeds with no ask" % tool)
+        # A Control tool still escalates for the Custom client.
+        r, _ = self.gated(hp, "connect", {"endpoint": "office"})
+        ok(is_error_result(r) and tool_text(r) == self.permission_text("launcher-p", "custom", "connect", self.DENIED),
+           "connect still escalates for the Custom client; Deny -> permission_required naming Custom")
+        ok(len(self.escalations(kp, "connect")) == 1, "one escalation asked about connect")
+        ok("stub: connect" not in self.log_text().split("escalate key=%s tool=connect" % kp)[-1],
+           "the denied connect never reached the stub")
+        hp.close()
+
+        # A Full control client asks nothing.
+        kl = self.key(self.LAUNCH_ID)
+        n_ask, n_esc = len(self.asks()), len(self.escalations(kl))
+        hf = self.spawn("launcher")
+        for name, args in (("get_status", {}), ("refresh_public_ip", {}), ("get_logs", {"lines": 5})):
+            r, _ = self.gated(hf, name, args)
+            ok((r.get("result") or {}).get("isError") is False, "Full control: %s succeeds" % name)
+        ok(len(self.asks()) == n_ask and len(self.escalations(kl)) == n_esc, "Full control: nothing was asked")
+        hf.close()
+
+        # First prompt answered with Read only, first call to connect -> level chosen.
+        iq = self.LAUNCH_ID + "q"
+        kq = self.key(iq)
+        os.replace(self.resign(iq), os.path.join(self.a["bin"], "launcher-q"))
+        self.ctl("mode level read_only", "escalate hold")
+        hq = self.spawn("launcher-q", ident=iq)
+        r, _ = self.gated(hq, "connect", {"endpoint": "office"})
+        print("    level chosen: " + tool_text(r))
+        ok(is_error_result(r) and tool_text(r) == self.permission_text("launcher-q", "read_only", "connect", self.LEVEL_CHOSEN),
+           "first prompt answered Read only, first call connect -> permission_required (level chosen)")
+        ok(len(self.asks("key=%s kind=signed" % kq)) == 1 and not self.escalations(kq),
+           "one first prompt for launcher-q and no escalation")
+        rec = self.permission_record(kq)
+        ok(rec is not None and rec.get("level") == "read_only", "mcp-permissions.json holds launcher-q as read_only")
+        r, _ = self.gated(hq, "get_status")
+        ok((r.get("result") or {}).get("isError") is False and len(self.asks("key=%s " % kq)) == 1,
+           "launcher-q's get_status then succeeds with no ask")
+        hq.close()
+        self.ctl("mode hold", "escalate hold")
+
+    # ── R ──
+    def suite_routing(self):
+        print("--- routing tools ---")
+        h = self.spawn("launcher")
+        g = self.sc(self.call(h, "get_routing", {}))
+        ok(g.get("profile") == {"id": "p-work", "name": "Work", "active": True} and g.get("mode") == "include"
+           and g.get("include") == ["corp.example"] and g.get("exclude") == ["192.168.1.0/24"]
+           and g.get("local_network") is True and g.get("local_proxy") == {"enabled": False, "port": 11080}
+           and g.get("max_entries_per_list") == 512, "get_routing {}: the active profile's routing")
+        lu = g.get("live_update") or {}
+        ok(lu.get("state") == "not_connected" and lu.get("reconnect_required") is False,
+           "get_routing while disconnected: live_update not_connected")
+        ok(g.get("server_routes") == {"available": False}, "no session: server_routes {available: false}")
+        ok(g.get("session_routes") == {"available": False}, "no session: session_routes {available: false}")
+        size0 = self.log_size()
+        a = self.sc(self.call(h, "add_routing_entries", {"entries": [" github.com "]}))
+        ok(a.get("changed") is True and a.get("mode") == "include" and a.get("added") == ["github.com"]
+           and a.get("already_listed") == [] and a.get("list") == ["corp.example", "github.com"],
+           "add_routing_entries ' github.com ': trimmed, into the Include list of the current mode")
+        ok((a.get("live_update") or {}).get("state") == "not_connected" and "next connect" in a.get("message", ""),
+           "while disconnected the write says it applies on the next connect: %r" % a.get("message"))
+        added = self.log_text(size0)
+        ok("stub: routing saved p-work mode=include include=corp.example,github.com" in added,
+           "the save went through the app's save path (the stub's mcpSaveRouting)")
+        ok("MCP: action add_routing_entries include 'github.com' profile p-work by v1:team:" in added,
+           "and was audited like the other state-changing tools")
+        size1 = self.log_size()
+        r = self.call(h, "add_routing_entries", {"entries": ["ok.example", "fd00::/8", "a.*.b"]})
+        t = tool_text(r)
+        ok(is_error_result(r) and t.startswith("invalid_entry: Nothing was changed.")
+           and "IPv6 entries aren't supported" in t and "A wildcard is only allowed at the start" in t,
+           "an invalid entry refuses the call with Settings' reasons: %r" % t)
+        ok("stub: routing saved" not in self.log_text(size1), "and nothing was saved")
+        a = self.sc(self.call(h, "add_routing_entries", {"entries": ["*.GitHub.com"]}))
+        ok(a.get("changed") is False and a.get("added") == [] and a.get("already_listed") == ["*.GitHub.com"],
+           "'*.GitHub.com' is already listed as github.com")
+        g = self.sc(self.call(h, "get_routing", {}))
+        ok(g.get("include") == ["corp.example", "github.com"], "get_routing shows the one add")
+        a = self.sc(self.call(h, "add_routing_entries", {"entries": ["10.1.0.0/16"], "mode": "exclude"}))
+        ok(a.get("mode") == "exclude" and a.get("list") == ["192.168.1.0/24", "10.1.0.0/16"],
+           "mode exclude: added to the Exclude list")
+        ok("\u2018Work\u2019 %s" % INACTIVE_HINT in a.get("message", ""),
+           "an add to the other mode's list says it has no effect yet: %r" % a.get("message"))
+        a = self.sc(self.call(h, "add_routing_entries", {"entries": ["github.com"]}))
+        ok(INACTIVE_HINT not in a.get("message", ""), "an edit to the current mode's list carries no such hint")
+        ok(self.sc(self.call(h, "get_routing", {})).get("mode") == "include", "an explicit list never switches the mode")
+        rm = self.sc(self.call(h, "remove_routing_entries", {"entries": ["10.1.0.0/16", "nope.example"], "mode": "exclude"}))
+        ok(rm.get("changed") is True and rm.get("removed") == ["10.1.0.0/16"] and rm.get("not_found") == ["nope.example"]
+           and rm.get("list") == ["192.168.1.0/24"], "remove_routing_entries: removed and not_found")
+        ok(INACTIVE_HINT in rm.get("message", ""), "a remove from the other mode's list says so too")
+        r = self.call(h, "get_routing", {"profile": "Lab"})
+        ok(is_error_result(r) and tool_text(r).startswith("ambiguous:"), "profile 'Lab' -> ambiguous")
+        r = self.call(h, "set_routing_mode", {"profile": "nope", "mode": "include"})
+        ok(is_error_result(r) and tool_text(r).startswith("not_found:"), "profile 'nope' -> not_found")
+        g = self.sc(self.call(h, "get_routing", {"profile": "Home"}))
+        ok(g.get("profile") == {"id": "p-home", "name": "Home", "active": False} and g.get("mode") == "exclude"
+           and g.get("exclude") == ["8.8.8.8"], "get_routing 'Home': another profile, by name")
+
+        print("--- routing tools while connected ---")
+        ok(self.sc(self.call(h, "connect", {"endpoint": "office"})).get("started") is True, "connect office (Work)")
+        ok(self.settle(h) == "connected", "settles to connected")
+        time.sleep(1.0)
+        g = self.sc(self.call(h, "get_routing", {"include_server_routes": True}))
+        lu = g.get("live_update") or {}
+        ok(lu.get("state") == "up_to_date" and lu.get("session_profile_id") == "p-work",
+           "connected: live_update up_to_date for the session's profile")
+        sr = g.get("server_routes") or {}
+        ok(sr.get("available") is True and sr.get("session_mode") == "include" and sr.get("gateway") == "198.51.100.1"
+           and (sr.get("counts") or {}).get("ipv4_vpn") == 1 and (sr.get("counts") or {}).get("dropped_include_mode") == 2
+           and len(sr.get("entries") or []) == 3, "server_routes: counts and, when asked, every entry")
+        sr = self.sc(self.call(h, "get_routing", {})).get("server_routes") or {}
+        ok(sr.get("available") is True and "entries" not in sr and "counts" in sr, "server_routes without the full list by default")
+        def iso(t):
+            return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ss = self.sc(self.call(h, "get_routing", {"include_session_routes": True})).get("session_routes") or {}
+        se = ss.get("entries") or []
+        ok(ss.get("available") is True and ss.get("count") == 3 and len(se) == 3,
+           "session_routes: the session's routes, when asked")
+        ok(len(se) == 3 and se[0].get("added") == iso(1798000065) and se[0].get("last_answer") == iso(1798000600)
+           and se[0].get("added_source") == "first_answer" and se[0].get("path") == "vpn",
+           "a domain route: added and last_answer as ISO 8601: %r" % (se[:1],))
+        ok(len(se) == 3 and se[1].get("added_source") == "adopted" and se[1].get("last_answer") is None
+           and se[2].get("added_source") == "session_start" and se[2].get("added") == iso(1798000000),
+           "adopted and session start; last_answer null for a non-domain route")
+        ss = self.sc(self.call(h, "get_routing", {})).get("session_routes") or {}
+        ok(ss == {"available": True, "count": 3}, "session_routes: only the count by default")
+        ss = self.sc(self.call(h, "get_routing", {"profile": "Home", "include_session_routes": True})).get("session_routes")
+        ok(ss == {"available": False}, "another profile than the session's: session_routes unavailable")
+        rm = self.sc(self.call(h, "remove_routing_entries", {"entries": ["github.com"]}))
+        ok((rm.get("live_update") or {}).get("state") == "applied" and "Removed github.com" in rm.get("message", "")
+           and "Applied to the connected VPN" in rm.get("message", ""),
+           "remove github.com while connected -> applied, in the same call: %r" % rm.get("message"))
+        t0 = time.time()
+        a = self.sc(self.call(h, "add_routing_entries", {"entries": ["github.com"]}))
+        dt = time.time() - t0
+        ok((a.get("live_update") or {}).get("state") == "applied" and a.get("list") == ["corp.example", "github.com"],
+           "re-add github.com while connected -> applied")
+        ok(0.5 <= dt < 3.0, "the write waited for the live update and returned in %.2f s" % dt)
+        # A write that changes nothing right after one that applied: it says so, and never
+        # echoes the earlier write's applied as its own.
+        t0 = time.time()
+        x = self.sc(self.call(h, "add_routing_entries", {"entries": ["github.com"]}))
+        dt = time.time() - t0
+        lu = x.get("live_update") or {}
+        ok(x.get("changed") is False and lu.get("state") == "up_to_date"
+           and "Already in" in x.get("message", "") and UNCHANGED in x.get("message", "")
+           and "Applied" not in x.get("message", ""),
+           "right after an applied add, re-adding it -> changed false, up_to_date, not applied: %r" % x.get("message"))
+        ok(dt < 0.5, "and it does not wait for a live update (%.2f s)" % dt)
+        x = self.sc(self.call(h, "remove_routing_entries", {"entries": ["gone.example"]}))
+        lu = x.get("live_update") or {}
+        ok(x.get("changed") is False and x.get("not_found") == ["gone.example"] and lu.get("state") == "up_to_date"
+           and UNCHANGED in x.get("message", "") and "Applied" not in x.get("message", ""),
+           "removing an entry that isn't listed -> changed false, up_to_date, not applied: %r" % x.get("message"))
+        # An edit that sends nothing to the tunnel right after one that applied: up_to_date,
+        # never the previous applied.
+        x = self.sc(self.call(h, "add_routing_entries", {"entries": ["10.2.0.0/16"], "mode": "exclude"}))
+        lu = x.get("live_update") or {}
+        ok(x.get("changed") is True and lu.get("state") == "up_to_date"
+           and "already has these settings" in x.get("message", "") and "Applied" not in x.get("message", ""),
+           "right after an applied add, an add to the inactive Exclude list -> up_to_date, not applied: %r"
+           % x.get("message"))
+        ok(INACTIVE_HINT in x.get("message", ""), "and the message says the Exclude list has no effect in Include mode")
+        x = self.sc(self.call(h, "remove_routing_entries", {"entries": ["10.2.0.0/16"], "mode": "exclude"}))
+        ok((x.get("live_update") or {}).get("state") == "up_to_date" and INACTIVE_HINT in x.get("message", ""),
+           "removing it again -> up_to_date, with the hint")
+        # A write that lands while an earlier, slow update is running: it is evaluated only
+        # after that one, so it can come back pending, and get_routing shows the outcome.
+        print("--- a write during a running update ---")
+        self.ctl("apply-delay 4", "settings-add p-work slow.example")
+        time.sleep(0.7)
+        t0 = time.time()
+        b = self.sc(self.call(h, "add_routing_entries", {"entries": ["late.example"]}))
+        dt = time.time() - t0
+        # The full 7 s wait is this check's point, not a slow round trip: kept out of the
+        # latency limits below and checked here instead.
+        self.latency["add_routing_entries"].pop()
+        lu = b.get("live_update") or {}
+        ok(b.get("changed") is True and b.get("list") == ["corp.example", "github.com", "slow.example", "late.example"],
+           "the write is saved next to the entry Settings saved")
+        ok(lu.get("state") == "pending" and "get_routing" in lu.get("message", "") and 6.5 <= dt < 8.5,
+           "a write during a 4 s update -> pending after the 7 s wait (%.2f s): %r" % (dt, lu.get("message")))
+        st, polls, t1 = None, 0, time.time()
+        while time.time() - t1 < 10:
+            polls += 1
+            st = (self.sc(self.call(h, "get_routing", {})).get("live_update") or {}).get("state")
+            if st != "pending":
+                break
+        ok(st == "applied", "polling get_routing: applied after %d poll(s), %.1f s" % (polls, time.time() - t1))
+        self.ctl("apply-delay 0")
+        x = self.sc(self.call(h, "remove_routing_entries", {"entries": ["slow.example", "late.example"]}))
+        ok((x.get("live_update") or {}).get("state") == "applied" and x.get("list") == ["corp.example", "github.com"],
+           "removing both again -> applied in the same call")
+        a = self.sc(self.call(h, "add_routing_entries", {"entries": ["refuse.example"]}))
+        lu = a.get("live_update") or {}
+        ok(lu.get("state") == "refused" and "stub refuses" in lu.get("message", "") and lu.get("will_retry") is False,
+           "a refused update -> refused, with the reason: %r" % lu.get("message"))
+        g = self.sc(self.call(h, "get_routing", {}))
+        ok((g.get("live_update") or {}).get("state") == "refused", "get_routing still reports it (the way to poll)")
+        rm = self.sc(self.call(h, "remove_routing_entries", {"entries": ["refuse.example"]}))
+        ok((rm.get("live_update") or {}).get("state") in ("applied", "up_to_date"), "removing it again clears the refusal")
+        m = self.sc(self.call(h, "set_routing_mode", {"mode": "exclude"}))
+        lu = m.get("live_update") or {}
+        ok(m.get("changed") is True and m.get("mode") == "exclude" and m.get("previous_mode") == "include",
+           "set_routing_mode exclude: changed, previous_mode include")
+        ok(lu.get("state") == "needs_reconnect" and lu.get("reconnect_required") is True
+           and "takes effect when you reconnect" in m.get("message", ""),
+           "a mode switch while connected says it needs a reconnect: %r" % m.get("message"))
+        g = self.sc(self.call(h, "get_routing", {}))
+        ok(g.get("mode") == "exclude" and (g.get("live_update") or {}).get("reconnect_required") is True,
+           "get_routing: mode exclude, reconnect_required")
+        m = self.sc(self.call(h, "set_routing_mode", {"mode": "include"}))
+        ok((m.get("live_update") or {}).get("reconnect_required") is False, "switching back: no reconnect needed")
+        m = self.sc(self.call(h, "set_routing_mode", {"mode": "include"}))
+        ok(m.get("changed") is False, "set_routing_mode to the current mode: changed false")
+        p = self.sc(self.call(h, "set_local_vpn_proxy", {"enabled": True}))
+        ok(p.get("changed") is True and p.get("local_proxy") == {"enabled": True, "port": 11080}
+           and (p.get("live_update") or {}).get("state") == "applied", "set_local_vpn_proxy on -> applied")
+        p = self.sc(self.call(h, "set_local_vpn_proxy", {"enabled": True}))
+        ok(p.get("changed") is False and (p.get("live_update") or {}).get("state") == "up_to_date"
+           and UNCHANGED in p.get("message", "") and "Applied" not in p.get("message", ""),
+           "on again, right after applied: changed false, up_to_date, not applied: %r" % p.get("message"))
+        p = self.sc(self.call(h, "set_local_vpn_proxy", {"enabled": False}))
+        ok(p.get("changed") is True and p.get("local_proxy", {}).get("enabled") is False, "set_local_vpn_proxy off")
+        o = self.sc(self.call(h, "add_routing_entries", {"profile": "Home", "entries": ["home.example"]}))
+        lu = o.get("live_update") or {}
+        ok(lu.get("state") == "other_profile" and "\u2018Work\u2019" in lu.get("message", ""),
+           "editing another profile while connected on Work -> other_profile: %r" % lu.get("message"))
+        self.call(h, "remove_routing_entries", {"profile": "Home", "entries": ["home.example"]})
+        ok(self.sc(self.call(h, "disconnect", {})).get("stopping") is True, "disconnect")
+        ok(self.settle(h) == "disconnected", "settles to disconnected")
+        g = self.sc(self.call(h, "get_routing", {}))
+        ok((g.get("live_update") or {}).get("state") == "not_connected" and g.get("server_routes") == {"available": False},
+           "after the disconnect: not_connected, no server routes")
+        self.proxy_rules_scenario(h)
+        ok(h.close() == 0, "routing helper exits 0")
+    def proxy_rules_scenario(self, h):
+        print("--- proxy rule tools ---")
+        def pats(o):
+            return [(x.get("pattern"), x.get("action")) for x in o.get("rules") or []]
+        g = self.sc(self.call(h, "get_proxy_rules", {}))
+        ok(g.get("profile") == {"id": "p-work", "name": "Work", "active": True}
+           and g.get("local_proxy") == {"enabled": False, "port": 11080}
+           and "pac_url" not in g and g.get("rules") == []
+           and g.get("default_action") == "direct" and g.get("max_rules") == 512,
+           "get_proxy_rules {}: the active profile's rules, no pac_url, Default direct, max 512: %r" % g)
+        size0 = self.log_size()
+        a = self.sc(self.call(h, "add_proxy_rules", {"rules": [{"pattern": " corp.example ", "action": "proxy"},
+                                                              {"pattern": "10.0.0.0/8", "action": "direct"}]}))
+        ok(a.get("changed") is True and pats(a) == [("corp.example", "proxy"), ("10.0.0.0/8", "direct")]
+           and [x.get("pattern") for x in a.get("added") or []] == ["corp.example", "10.0.0.0/8"]
+           and a.get("already_listed") == [] and "live_update" not in a,
+           "add_proxy_rules two rules: trimmed, appended in order, no live_update")
+        ok("is off for \u2018Work\u2019" in a.get("message", ""), "the message says the proxy is off: %r" % a.get("message"))
+        ok("stub: routing saved p-work" in self.log_text(size0) and "proxy_rules=2" in self.log_text(size0),
+           "saved through mcpSaveRouting (stub logged proxy_rules=2)")
+        ok("MCP: action add_proxy_rules 'corp.example'=proxy,'10.0.0.0/8'=direct profile p-work" in self.log_text(size0),
+           "audit line for add_proxy_rules")
+        r = self.call(h, "add_proxy_rules", {"rules": [{"pattern": "ok.example", "action": "proxy"},
+                                                       {"pattern": "fd00::/8", "action": "direct"}]})
+        ok(is_error_result(r) and "invalid_entry" in tool_text(r) and "Nothing was changed." in tool_text(r)
+           and "fd00::/8" in tool_text(r), "an invalid pattern -> invalid_entry, nothing changed: %r" % tool_text(r))
+        d = self.sc(self.call(h, "add_proxy_rules", {"rules": [{"pattern": "*.corp.example", "action": "direct"}]}))
+        ok(d.get("changed") is False and d.get("added") == []
+           and [(x.get("pattern"), x.get("action")) for x in d.get("already_listed") or []] == [("corp.example", "proxy")]
+           and pats(d) == [("corp.example", "proxy"), ("10.0.0.0/8", "direct")],
+           "a duplicate written another way -> already_listed with the stored rule, nothing added")
+        m = self.sc(self.call(h, "move_proxy_rule", {"pattern": "10.0.0.0/8", "to": 0}))
+        ok(m.get("changed") is True and m.get("from") == 1 and m.get("to") == 0
+           and pats(m) == [("10.0.0.0/8", "direct"), ("corp.example", "proxy")] and "live_update" not in m,
+           "move_proxy_rule 10.0.0.0/8 to 0: from 1, to 0")
+        r = self.call(h, "move_proxy_rule", {"pattern": "corp.example", "to": 5})
+        ok(is_error_result(r) and "to must be from 0 to 1" in tool_text(r), "move past the end -> invalid: %r" % tool_text(r))
+        r = self.call(h, "move_proxy_rule", {"pattern": "nope.example", "to": 0})
+        ok(is_error_result(r) and "No proxy rule 'nope.example'." in tool_text(r), "move of an unknown pattern -> not_found")
+        rm = self.sc(self.call(h, "remove_proxy_rules", {"patterns": [".corp.example", "nope.example"]}))
+        ok(rm.get("changed") is True and [x.get("pattern") for x in rm.get("removed") or []] == ["corp.example"]
+           and rm.get("not_found") == ["nope.example"] and pats(rm) == [("10.0.0.0/8", "direct")],
+           "remove_proxy_rules: by another spelling, not_found reported")
+        sd = self.sc(self.call(h, "set_proxy_default_action", {"action": "proxy"}))
+        ok(sd.get("changed") is True and sd.get("default_action") == "proxy" and sd.get("previous_default_action") == "direct"
+           and "live_update" not in sd, "set_proxy_default_action proxy: changed, previous direct")
+        sd = self.sc(self.call(h, "set_proxy_default_action", {"action": "proxy"}))
+        ok(sd.get("changed") is False and "already proxy" in sd.get("message", ""), "the same Default again: changed false")
+        o = self.sc(self.call(h, "add_proxy_rules", {"profile": "Home", "rules": [{"pattern": "home.example", "action": "direct"}]}))
+        ok(o.get("changed") is True and (o.get("profile") or {}).get("id") == "p-home",
+           "add_proxy_rules on another profile by name")
+        self.call(h, "remove_proxy_rules", {"profile": "Home", "patterns": ["home.example"]})
+        g = self.sc(self.call(h, "get_proxy_rules", {}))
+        ok(pats(g) == [("10.0.0.0/8", "direct")] and g.get("default_action") == "proxy",
+           "get_proxy_rules reads the saved rules and Default back")
+        gr = self.sc(self.call(h, "get_routing", {}))
+        ok(sorted(gr.keys()) == sorted(["profile", "mode", "exclude", "include", "local_network", "local_proxy",
+                                         "max_entries_per_list", "live_update", "server_routes", "session_routes"])
+           and gr.get("local_proxy") == {"enabled": False, "port": 11080},
+           "get_routing still has no rules key and local_proxy {enabled, port}")
+        self.call(h, "remove_proxy_rules", {"patterns": ["10.0.0.0/8"]})
+        self.call(h, "set_proxy_default_action", {"action": "direct"})
 
     # ── E ──
     def suite_e(self):
@@ -996,6 +1622,12 @@ class E2E:
         st = self.sc(self.call(h, "get_status", {}))
         ok(st.get("endpoint") == {"key": "office", "label": "Home Office", "host": "vpn-homeoffice.example.com"},
            "get_status: Home's office with its own host")
+        both = {"direct": {"status": "known", "ip": "198.51.100.7", "country": "JP"},
+                "vpn": {"status": "not_measured", "reason": "no route through the VPN"}}
+        ok(st.get("public_ips") == both and st.get("public_ip", {}).get("ip") == "198.51.100.7",
+           "get_status connected with split routing: public_ips beside public_ip")
+        p = self.sc(self.call(h, "refresh_public_ip", {}))
+        ok(p.get("public_ips") == both, "refresh_public_ip connected: public_ips")
         d = self.sc(self.call(h, "disconnect", {}))
         ok(d.get("stopping") is True, "disconnect -> stopping")
         sp = self.sc(self.switch(h, "Work"))
@@ -1010,7 +1642,10 @@ class E2E:
         ok(d.get("stopping") is False and d.get("message") == "Already disconnected", "disconnect again -> Already disconnected")
         p = self.sc(self.call(h, "refresh_public_ip", {}))
         ok(p.get("public_ip") == {"status": "known", "ip": "198.51.100.7", "country": "JP"}, "refresh_public_ip -> 198.51.100.7 JP")
+        ok("public_ips" not in p, "refresh_public_ip disconnected: one address, no public_ips")
+        ok("public_ips" not in self.sc(self.call(h, "get_status", {})), "get_status disconnected: no public_ips")
         self.check_logs(self.call(h, "get_logs", {"lines": 20}))
+        self.check_helper_logs(h)
         ok(h.request("ping").get("result") == {}, "ping -> {}")
         ok(h.close() == 0, "legacy helper exits 0 on stdin EOF")
 
@@ -1155,7 +1790,8 @@ class E2E:
         print("--- latency (tools/call round trips) ---")
         for name, ts in sorted(self.latency.items()):
             print("    %-18s n=%-3d median=%.1f ms max=%.1f ms" % (name, len(ts), statistics.median(ts) * 1000, max(ts) * 1000))
-            limit = 8.0 if name == "refresh_public_ip" else 1.0
+            # Routing writes wait for the live update; proxy rule writes answer at once (1 s).
+            limit = 8.0 if name == "refresh_public_ip" else (3.0 if name in ROUTING_WRITES else 1.0)
             ok(max(ts) < limit, "%s round trips under %.0f s" % (name, limit))
 
     def replace_helper(self):
@@ -1206,6 +1842,51 @@ class E2E:
         ok(lg.get("truncated") is False, "truncated is false")
 
 
+    def check_helper_logs(self, h):
+        # fixture-helper.log stands in for this session's helper log, .1 for the one before.
+        time.sleep(10)  # a fresh rate-limit window: the legacy flow has used most of it
+        lg = self.sc(self.call(h, "get_logs", {"source": "helper"}))
+        lines = lg.get("lines", [])
+        text = "\n".join(lines)
+        for l in lines:
+            print("      | " + l)
+        ok(lg.get("source") == "helper" and lg.get("returned") == 4 and len(lines) == 4,
+           "get_logs {source: helper}: the whole current file, 4 lines")
+        ok(lines[:1] == ["[2026-12-14 10:01:00] [anyway-helper] tunnel started pid=4242 host=10.9.9.9 mode=include"],
+           "a plain helper line is kept unchanged")
+        for secret in ("HELPERSECRET1", "HELPERSECRET2", "HELPERSECRET3"):
+            ok(secret not in text, "get_logs {source: helper} hides %s" % secret)
+        ok("https://sso.example/x?<redacted>" in text and (lg.get("redactions") or 0) >= 3,
+           "the helper's lines go through the same redaction")
+        pv = self.sc(self.call(h, "get_logs", {"source": "helper_previous", "lines": 1}))
+        pl = pv.get("lines", [])
+        ok(pv.get("source") == "helper_previous" and pv.get("returned") == 1 and len(pl) == 1
+           and pl[0].startswith("[2026-12-14 09:59:58]") and "PREVSECRET1" not in pl[0],
+           "get_logs {source: helper_previous, lines: 1}: the .1 file's last line, redacted")
+        cn = self.sc(self.call(h, "get_logs", {"lines": 20, "source": "connection"}))
+        ok(cn.get("source") == "connection" and cn.get("session") == "current" and cn.get("returned") == 20,
+           "source connection: the current file, as before, now with source and session")
+        listed = cn.get("sessions") or []
+        ok([e.get("session") for e in listed] == ["current", "1"]
+           and listed[1].get("start") == "2026-12-13T08:00:00Z" and listed[1].get("endpoint") == "Data Center 2",
+           "sessions: current and fixture.log.1 with its header's start and endpoint")
+        c1 = self.sc(self.call(h, "get_logs", {"session": "1"}))
+        c1l = c1.get("lines", [])
+        ok(c1.get("session") == "1" and c1.get("session_start") == "2026-12-13T08:00:00Z" and len(c1l) == 4
+           and "Set-Cookie: <redacted>" in c1l and "CONNPREVSECRET1" not in "\n".join(c1l),
+           "get_logs {session: 1}: the .1 file, redacted the same way")
+        bt = self.sc(self.call(h, "get_logs", {"session": "2026-12-13T17:00:00+09:00", "lines": 1}))
+        ok(bt.get("session") == "1" and bt.get("returned") == 1, "get_logs by the session's ISO start (another offset)")
+        nf = self.call(h, "get_logs", {"session": "2026-01-01T00:00:00Z"})
+        ok(is_error_result(nf) and "No connection log session started at" in tool_text(nf),
+           "get_logs at a time no session started: an error naming it")
+        c2 = self.sc(self.call(h, "get_logs", {"session": 2}))
+        ok(c2.get("session") == "2" and c2.get("returned") == 0 and c2.get("message") == "No previous connection session",
+           "get_logs {session: 2} with no .2: a message")
+        h1 = self.sc(self.call(h, "get_logs", {"source": "helper", "session": "1", "lines": 1}))
+        ok(h1.get("source") == "helper" and h1.get("session") == "1" and h1.get("lines") == pl
+           and h1.get("session_start") == pv.get("session_start"),
+           "source helper, session 1: the same as the deprecated helper_previous")
 def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "protocol":
         protocol(sys.argv[2])

@@ -167,6 +167,41 @@ jobs:
       - name: Test connect flow
         if: needs.changes.outputs.code != 'false'
         run: sh test/test-connect-flow.sh
+      # The Swift harness for split tunnelling: entry parsing, PAC, DNS wire parsing,
+      # config decode and migration, the session files and the connect payload. Pure
+      # Foundation, no root, no network.
+      - name: Test split tunnel
+        if: needs.changes.outputs.code != 'false'
+        run: sh test/test-split-tunnel.sh
+      # The MCP routing tools' rules and shapes, and changing an AI assistant's stored
+      # answer. Pure Foundation on literal JSON and a scratch approvals file.
+      - name: Test MCP routing and approvals
+        if: needs.changes.outputs.code != 'false'
+        run: sh test/test-mcp-unit.sh
+      # The routing status model: the netstat, ack and pre-route log parsers, each
+      # list entry's status and the Status window's rows. Pure Foundation on literal
+      # fixtures; no netstat run, nothing under /var/run read.
+      - name: Test routing status
+        if: needs.changes.outputs.code != 'false'
+        run: sh test/test-routing-status.sh
+      # ⌘W on the Status and Settings windows, the menu's Status… shortcut and the
+      # public IP rows, against the real AppKit classes. Links Sparkle from the built
+      # bundle; no config, session or helper is read.
+      - name: Test window keys
+        if: needs.changes.outputs.code != 'false'
+        run: sh test/test-window-keys.sh AnywayConnect.app
+      # MCP permission levels: the first prompt's level popup, the out-of-level prompt,
+      # and Settings ▸ AI Assistants' Access popups and Custom checklist, through the
+      # real gate on scratch stores. Links Sparkle from the built bundle.
+      - name: Test MCP permissions UI
+        if: needs.changes.outputs.code != 'false'
+        run: sh test/test-mcp-permissions-ui.sh AnywayConnect.app
+      # Whether installed root files count as this build's: the forwarder by signed
+      # code (cdhash), the scripts by bytes. Builds the forwarder from its sources;
+      # without a Developer ID it signs ad hoc and skips the timestamped-signature case.
+      - name: Test support-file identity
+        if: needs.changes.outputs.code != 'false'
+        run: sh test/test-support-files.sh
       # The cask's refusal to uninstall while a tunnel is up. Runs here rather than only
       # on the release path because the guard is Ruby inside a shell heredoc, where the
       # shell eats an unescaped backtick without complaint — and the cask is rendered on

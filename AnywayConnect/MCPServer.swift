@@ -41,6 +41,20 @@ protocol MCPAppControl: AnyObject {
     func mcpRefreshStatus()
     var mcpPublicIPInFlight: Bool { get }
     var mcpLogURL: URL { get }
+    /// The privileged helper's log, for get_logs {source: "helper"}.
+    var mcpHelperLogURL: URL { get }
+    /// A profile's routing as saved, by profile id; nil for an unknown id.
+    func mcpRouting(profileID: String) -> MCPRoutingSettings?
+    /// Save a profile's routing through the path Settings ▸ Profiles ▸ Routing saves
+    /// through, so the same debounced live update follows. false for an unknown id.
+    func mcpSaveRouting(profileID: String, _ settings: MCPRoutingSettings) -> Bool
+    /// Where the live update of the connected session stands.
+    var mcpLiveStatus: MCPLiveStatus { get }
+    /// What the server pushed for the running session; nil without a live session.
+    var mcpServerRoutes: MCPServerRoutes? { get }
+    /// Status ▸ Routes for the connected session, when `profileID` is its profile; nil
+    /// otherwise.
+    func mcpSessionRoutes(profileID: String) -> [MCPSessionRoute]?
 }
 
 /// A read-only view of the app's state, built without side effects.
@@ -63,6 +77,15 @@ struct MCPSnapshot {
     enum PublicIP {
         case off, checking, unavailable
         case known(ip: String, country: String?)
+        /// Only in `publicIPs`: that side has no route to ask over.
+        case notMeasured(reason: String)
+    }
+
+    /// Both addresses with split routing: what destinations that bypass the VPN see,
+    /// and what those through it see.
+    struct PublicIPs {
+        var direct: PublicIP
+        var vpn: PublicIP
     }
 
     var phase: Phase
@@ -76,6 +99,8 @@ struct MCPSnapshot {
     var publicIP: PublicIP
     var appVersion: String
     var appBuild: String
+    /// nil with one address: not connected, a full tunnel, or the lookup off.
+    var publicIPs: PublicIPs? = nil
 
     var activeProfile: Profile? {
         guard let i = activeProfileIndex, profiles.indices.contains(i) else { return nil }
@@ -359,7 +384,7 @@ final class MCPServer {
         let holder = WaiterHolder()
         let approvals = self.approvals
         DispatchQueue.main.async {
-            holder.id = approvals.gate(host) { verdictBox.set($0) }
+            holder.id = approvals.gate(host, op: call.op) { verdictBox.set($0) }
         }
         let verdict: MCPGateVerdict
         if let v = verdictBox.wait(timeout: approvalWait) {
@@ -376,8 +401,12 @@ final class MCPServer {
             hostLog.log("AnywayConnect MCP: HOST \(host.key) declined")
             reply(fd, .failure(Self.declinedError(record)))
             return
+        case .outOfLevel(let record, let op, let why):
+            hostLog.log("AnywayConnect MCP: HOST \(host.key) \(op.rawValue) outside its level")
+            reply(fd, .failure(Self.permissionError(record, op, why)))
+            return
         case .pending(let why):
-            reply(fd, .failure(Self.pendingError(why, name: host.name)))
+            reply(fd, .failure(Self.pendingError(why, name: host.name, tool: call.op)))
             return
         case .cancelled:
             reply(fd, .failure(MCPWireError(code: "disabled", message: Self.disabledMessage)))
@@ -406,11 +435,14 @@ final class MCPServer {
 
     static let disabledMessage = "AI assistant control is turned off in Settings ▸ AI Assistants"
 
-    static func pendingError(_ why: MCPGateVerdict.PendingReason, name: String) -> MCPWireError {
+    static func pendingError(_ why: MCPGateVerdict.PendingReason, name: String, tool: MCPOp) -> MCPWireError {
         switch why {
         case .timedOut, .waiterLimit:
             return MCPWireError(code: "approval_pending", message: "Waiting for approval in AnywayConnect. "
-                + "It is asking whether “\(name)” may control it; answer the prompt there, then call this tool again.")
+                + "It is asking whether “\(name)” may use \(tool.rawValue); answer the prompt there, then call this tool again.")
+        case .clientPrompt:
+            return MCPWireError(code: "approval_pending", message: "AnywayConnect is already asking about another "
+                + "tool for “\(name)”. Answer that prompt in AnywayConnect, then call this tool again.")
         case .promptLimit:
             return MCPWireError(code: "approval_pending", message: "AnywayConnect is already asking about "
                 + "other apps. Answer those prompts in AnywayConnect, then call this tool again.")
@@ -424,8 +456,27 @@ final class MCPServer {
         f.dateFormat = "yyyy-MM-dd"
         let name = MCPText.oneLine(r.name, max: MCPHostName.maxCharacters)
         return MCPWireError(code: "approval_declined", message: "AnywayConnect is set to not allow “\(name)” "
-            + "(answered Don't Allow on \(f.string(from: r.decidedAt))). To change this, open AnywayConnect's "
-            + "Settings ▸ AI Assistants, remove “\(name)” from the list, and call this tool again to be asked again.")
+            + "(Not allowed since \(f.string(from: r.decidedAt))). To change this, open AnywayConnect's "
+            + "Settings ▸ AI Assistants and choose an access level for “\(name)”, then call this tool again.")
+    }
+    /// A call outside the client's level, refused: says the level, the tool's category,
+    /// why, and the level that would include it.
+    static func permissionError(_ r: MCPApprovalRecord, _ op: MCPOp,
+                                _ why: MCPGateVerdict.OutOfLevelReason) -> MCPWireError {
+        let name = MCPText.oneLine(r.name, max: MCPHostName.maxCharacters)
+        let tool = op.rawValue
+        let reason: String
+        switch why {
+        case .denied:     reason = "The user denied this call."
+        case .unanswered: reason = "The request was not answered."
+        case .rateLimited(let n):
+            reason = "AnywayConnect asked about this tool less than a minute ago and won't ask again for \(max(1, n)) s."
+        case .levelChosen: reason = "That level was just chosen in AnywayConnect."
+        }
+        return MCPWireError(code: "permission_required", message: "“\(name)” is set to \(r.access.level.displayName) "
+            + "in AnywayConnect, and \(tool) is a \(op.category.displayName) tool. \(reason) To allow it, set "
+            + "“\(name)” to \(op.category.neededLevelName), or to Custom with \(tool) checked, in AnywayConnect's "
+            + "Settings ▸ AI Assistants, then call this tool again.")
     }
 
     static func hostUnknownError(_ e: MCPHostError) -> MCPWireError {
@@ -467,6 +518,37 @@ final class MCPServer {
 
     typealias Completion = (Result<[String: Any], MCPWireError>) -> Void
 
+    /// get_logs for one session's file: the lines as MCPLogRedactor shapes them, the
+    /// source as asked, the session as a number or "current", its start (ISO 8601 or
+    /// null) and every session there is, so a caller can pick one by its start.
+    static func logResult(type: LogType, base: URL, source: String, session: String,
+                          lines: Int) -> Result<[String: Any], MCPWireError> {
+        let all = SessionLog.sessions(type, base: base)
+        guard let pick = SessionLog.find(session, type: type, base: base) else {
+            return .failure(MCPWireError(code: "not_found",
+                message: "No \(type == .connection ? "connection" : "privileged helper") log session started at "
+                    + "\(session). get_logs lists the sessions there are under sessions."))
+        }
+        var r = type == .helper
+            ? MCPLogRedactor.helperTail(url: pick.url, previous: pick.index > 0, lines: lines)
+            : MCPLogRedactor.tail(url: pick.url, lines: lines)
+        if type == .connection, pick.index > 0, !FileManager.default.fileExists(atPath: pick.url.path) {
+            r["message"] = "No previous connection session"
+        }
+        r["source"] = source
+        r["session"] = Self.sessionName(pick.index)
+        r["session_start"] = pick.start.map(SessionLog.iso) ?? NSNull()
+        r["sessions"] = all.map { s -> [String: Any] in
+            var e: [String: Any] = ["session": Self.sessionName(s.index),
+                                    "start": s.start.map(SessionLog.iso) ?? NSNull()]
+            if let ep = s.endpoint { e["endpoint"] = ep }
+            return e
+        }
+        return .success(r)
+    }
+
+    static func sessionName(_ index: Int) -> String { index == 0 ? "current" : String(index) }
+
     private func fail(_ code: String, _ message: String) -> Result<[String: Any], MCPWireError> {
         .failure(MCPWireError(code: code, message: message))
     }
@@ -507,6 +589,7 @@ final class MCPServer {
 
         case .refreshPublicIP:
             if case .off = snap.publicIP {
+                // No public_ips: the lookup is off.
                 completion(.success(["public_ip": Self.publicIPObject(.off),
                     "message": "Public IP lookup is off (Settings ▸ General ▸ Show public IP in the menu)"]))
                 return
@@ -515,9 +598,234 @@ final class MCPServer {
             control.mcpRefreshStatus()
             waitForPublicIP(deadline: Date().addingTimeInterval(7), completion: completion)
 
-        case .getLogs(let lines):
-            let url = control.mcpLogURL
-            workQueue.async { completion(.success(MCPLogRedactor.tail(url: url, lines: lines))) }
+        case .getLogs(let lines, let source, let session):
+            let type: LogType = source == "connection" ? .connection : .helper
+            let base = type == .connection ? control.mcpLogURL : control.mcpHelperLogURL
+            // helper_previous (deprecated) is helper's session 1.
+            let wanted = source == "helper_previous" ? "1" : session
+            workQueue.async {
+                completion(Self.logResult(type: type, base: base, source: source, session: wanted, lines: lines))
+            }
+        case .getRouting(let selector, let full, let sessionFull):
+            completion(getRouting(selector, full: full, sessionFull: sessionFull, snap, control))
+
+        case .addRoutingEntries(let selector, let mode, let entries):
+            editRouting(selector, .add(entries: entries, mode: mode.flatMap(SplitMode.init(rawValue:))),
+                        snap, control, by: by, completion: completion)
+
+        case .removeRoutingEntries(let selector, let mode, let entries):
+            editRouting(selector, .remove(entries: entries, mode: mode.flatMap(SplitMode.init(rawValue:))),
+                        snap, control, by: by, completion: completion)
+
+        case .setRoutingMode(let selector, let mode):
+            guard let m = SplitMode(rawValue: mode) else {
+                completion(fail("invalid", "mode must be exclude or include")); return
+            }
+            editRouting(selector, .setMode(m), snap, control, by: by, completion: completion)
+
+        case .setLocalVPNProxy(let selector, let on):
+            editRouting(selector, .setProxy(on), snap, control, by: by, completion: completion)
+
+        case .getProxyRules(let selector):
+            completion(getProxyRules(selector, snap, control))
+
+        case .addProxyRules(let selector, let rules):
+            var typed: [ProxyRule] = []
+            for rule in rules {
+                guard let a = ProxyAction(rawValue: rule.action) else {
+                    completion(fail("invalid", "action must be proxy or direct")); return
+                }
+                typed.append(ProxyRule(pattern: rule.pattern, action: a))
+            }
+            editProxyRules(selector, .add(typed), snap, control, by: by, completion: completion)
+
+        case .removeProxyRules(let selector, let patterns):
+            editProxyRules(selector, .remove(patterns), snap, control, by: by, completion: completion)
+
+        case .moveProxyRule(let selector, let pattern, let to):
+            editProxyRules(selector, .move(pattern: pattern, to: to), snap, control, by: by, completion: completion)
+
+        case .setProxyDefaultAction(let selector, let action):
+            guard let a = ProxyAction(rawValue: action) else {
+                completion(fail("invalid", "action must be proxy or direct")); return
+            }
+            editProxyRules(selector, .setDefault(a), snap, control, by: by, completion: completion)
+        }
+    }
+
+    // MARK: - Routing
+
+    private func routingProfile(_ selector: String?, _ snap: MCPSnapshot) -> Result<Int, MCPWireError> {
+        MCPRoutingTools.resolveProfile(selector, ids: snap.profiles.map { $0.id },
+                                       names: snap.profiles.map { $0.name }, active: snap.activeProfileIndex)
+    }
+
+    private func profileName(_ snap: MCPSnapshot) -> (String) -> String? {
+        { id in snap.profiles.first { $0.id == id }?.name }
+    }
+
+    private func getRouting(_ selector: String?, full: Bool, sessionFull: Bool, _ snap: MCPSnapshot,
+                            _ control: MCPAppControl) -> Result<[String: Any], MCPWireError> {
+        let i: Int
+        switch routingProfile(selector, snap) {
+        case .failure(let e): return .failure(e)
+        case .success(let x): i = x
+        }
+        let p = snap.profiles[i]
+        guard let settings = control.mcpRouting(profileID: p.id) else {
+            return fail("not_found", "The profile '\(MCPRoutingTools.quoted(p.name))' is gone")
+        }
+        let live = MCPRoutingTools.liveView(control.mcpLiveStatus, profileID: p.id, profileName: profileName(snap))
+        return .success(MCPRoutingTools.routingResult(
+            id: p.id, name: p.name, active: i == snap.activeProfileIndex, settings: settings,
+            live: live, serverRoutes: control.mcpServerRoutes, full: full,
+            sessionRoutes: control.mcpSessionRoutes(profileID: p.id), fullSessionRoutes: sessionFull))
+    }
+
+    /// Validate, save as Settings saves, then wait (without blocking main) for the
+    /// live update that save triggers, up to MCPRoutingTools.liveWait.
+    private func editRouting(_ selector: String?, _ edit: MCPRoutingEdit, _ snap: MCPSnapshot,
+                             _ control: MCPAppControl, by: String, completion: @escaping Completion) {
+        let i: Int
+        switch routingProfile(selector, snap) {
+        case .failure(let e): completion(.failure(e)); return
+        case .success(let x): i = x
+        }
+        let p = snap.profiles[i]
+        guard let before = control.mcpRouting(profileID: p.id) else {
+            completion(fail("not_found", "The profile '\(MCPRoutingTools.quoted(p.name))' is gone")); return
+        }
+        let r: MCPRoutingEditResult
+        switch MCPRoutingEditor.apply(edit, to: before) {
+        case .failure(let e): completion(.failure(e)); return
+        case .success(let x): r = x
+        }
+        var after: Int?
+        if r.changed {
+            NSLog("AnywayConnect MCP: action %@ profile %@ by %@", Self.auditText(edit, r), p.id, by)
+            guard control.mcpSaveRouting(profileID: p.id, r.settings) else {
+                completion(fail("not_found", "The profile '\(MCPRoutingTools.quoted(p.name))' is gone")); return
+            }
+            after = control.mcpLiveStatus.changeSeq
+        }
+        var result = MCPRoutingTools.writeResult(edit, r, before: before, id: p.id, name: p.name,
+                                                 active: i == snap.activeProfileIndex)
+        let summary = MCPRoutingTools.summary(edit, r, profileName: p.name)
+        let names = profileName(snap)
+        guard r.changed else {
+            // Nothing saved, so nothing to wait for, and the latest outcome is an
+            // earlier change's: say so rather than echo it as this call's.
+            let live = MCPRoutingTools.unchangedView(control.mcpLiveStatus, profileID: p.id, profileName: names)
+            result["live_update"] = MCPRoutingTools.liveObject(live)
+            result["message"] = summary + " " + live.message
+            completion(.success(result))
+            return
+        }
+        let deadline = Date().addingTimeInterval(MCPRoutingTools.liveWait)
+        waitForLive(profileID: p.id, after: after, deadline: deadline, names: names) { live in
+            result["live_update"] = MCPRoutingTools.liveObject(live)
+            result["message"] = summary + " " + live.message
+            completion(.success(result))
+        }
+    }
+
+    // MARK: - Proxy rules
+
+    private func getProxyRules(_ selector: String?, _ snap: MCPSnapshot,
+                               _ control: MCPAppControl) -> Result<[String: Any], MCPWireError> {
+        let i: Int
+        switch routingProfile(selector, snap) {
+        case .failure(let e): return .failure(e)
+        case .success(let x): i = x
+        }
+        let p = snap.profiles[i]
+        guard let settings = control.mcpRouting(profileID: p.id) else {
+            return fail("not_found", "The profile '\(MCPRoutingTools.quoted(p.name))' is gone")
+        }
+        return .success(MCPRoutingTools.proxyRulesResult(
+            id: p.id, name: p.name, active: i == snap.activeProfileIndex, settings: settings))
+    }
+
+    /// Validate and save as Settings saves, then answer at once: the proxy decides the
+    /// next connection by the saved rules, and the tunnel is never touched, so there is
+    /// no live update to wait for.
+    private func editProxyRules(_ selector: String?, _ edit: MCPProxyRuleEdit, _ snap: MCPSnapshot,
+                                _ control: MCPAppControl, by: String, completion: @escaping Completion) {
+        let i: Int
+        switch routingProfile(selector, snap) {
+        case .failure(let e): completion(.failure(e)); return
+        case .success(let x): i = x
+        }
+        let p = snap.profiles[i]
+        guard let before = control.mcpRouting(profileID: p.id) else {
+            completion(fail("not_found", "The profile '\(MCPRoutingTools.quoted(p.name))' is gone")); return
+        }
+        let r: MCPProxyRuleEditResult
+        switch MCPProxyRuleEditor.apply(edit, to: before) {
+        case .failure(let e): completion(.failure(e)); return
+        case .success(let x): r = x
+        }
+        if r.changed {
+            NSLog("AnywayConnect MCP: action %@ profile %@ by %@", Self.proxyAuditText(edit, r), p.id, by)
+            guard control.mcpSaveRouting(profileID: p.id, r.settings) else {
+                completion(fail("not_found", "The profile '\(MCPRoutingTools.quoted(p.name))' is gone")); return
+            }
+        }
+        let active = i == snap.activeProfileIndex
+        var result = MCPRoutingTools.proxyWriteResult(edit, r, id: p.id, name: p.name, active: active)
+        result["message"] = MCPRoutingTools.proxySummary(edit, r, profileName: p.name,
+                                                         proxyEnabled: r.settings.proxyEnabled, isActive: active)
+        completion(.success(result))
+    }
+
+    /// The audit line's action for a proxy rule write, patterns quoted.
+    static func proxyAuditText(_ edit: MCPProxyRuleEdit, _ r: MCPProxyRuleEditResult) -> String {
+        let q = { (s: String) in "'" + MCPRoutingTools.quoted(s) + "'" }
+        switch edit {
+        case .add:
+            return "add_proxy_rules " + r.added.map { q($0.pattern) + "=" + $0.action.rawValue }.joined(separator: ",")
+        case .remove:
+            return "remove_proxy_rules " + r.removed.map { q($0.pattern) }.joined(separator: ",")
+        case .move:
+            let to = r.to ?? 0
+            let pattern = r.settings.proxyRules.indices.contains(to) ? r.settings.proxyRules[to].pattern : ""
+            return "move_proxy_rule \(q(pattern)) \(r.from ?? 0)->\(to)"
+        case .setDefault(let a):
+            return "set_proxy_default_action \(a.rawValue)"
+        }
+    }
+
+    /// Re-check without blocking main, so the app's evaluation can land. Only a write
+    /// that changed something waits.
+    private func waitForLive(profileID: String, after: Int?, deadline: Date,
+                             names: @escaping (String) -> String?,
+                             done: @escaping (MCPLiveStatus.Outcome) -> Void) {
+        guard let control else {
+            done(.init(seq: 0, state: .pending, message: "AnywayConnect is shutting down.", willRetry: false, profileID: nil))
+            return
+        }
+        let v = MCPRoutingTools.liveView(control.mcpLiveStatus, profileID: profileID, after: after, profileName: names)
+        if after == nil || v.state != .pending || Date() >= deadline {
+            done(v)
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + MCPRoutingTools.livePoll) { [weak self] in
+            guard let self else {
+                done(.init(seq: 0, state: .pending, message: "AnywayConnect is shutting down.", willRetry: false, profileID: nil))
+                return
+            }
+            self.waitForLive(profileID: profileID, after: after, deadline: deadline, names: names, done: done)
+        }
+    }
+
+    /// The audit line's action: the tool and what it changed, entries quoted.
+    static func auditText(_ edit: MCPRoutingEdit, _ r: MCPRoutingEditResult) -> String {
+        let list = { (xs: [String]) in xs.map { "'" + MCPRoutingTools.quoted($0) + "'" }.joined(separator: ",") }
+        switch edit {
+        case .add:          return "add_routing_entries \(r.listMode?.rawValue ?? "?") \(list(r.added))"
+        case .remove:       return "remove_routing_entries \(r.listMode?.rawValue ?? "?") \(list(r.removed))"
+        case .setMode(let m):  return "set_routing_mode \(m.rawValue)"
+        case .setProxy(let on): return "set_local_vpn_proxy \(on ? "on" : "off")"
         }
     }
 
@@ -527,7 +835,10 @@ final class MCPServer {
             completion(fail("internal", "AnywayConnect is shutting down")); return
         }
         if !control.mcpPublicIPInFlight || Date() >= deadline {
-            completion(.success(["public_ip": Self.publicIPObject(control.mcpSnapshot.publicIP)]))
+            let snap = control.mcpSnapshot
+            var out: [String: Any] = ["public_ip": Self.publicIPObject(snap.publicIP)]
+            if let both = snap.publicIPs { out["public_ips"] = Self.publicIPsObject(both) }
+            completion(.success(out))
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
@@ -639,7 +950,15 @@ final class MCPServer {
             var o: [String: Any] = ["status": "known", "ip": ip]
             if let country { o["country"] = country }
             return o
+        case .notMeasured(let reason):
+            return ["status": "not_measured", "reason": reason]
         }
+    }
+
+    /// `public_ips`, beside `public_ip`, which keeps the address an unbound request
+    /// sees for clients that read only that.
+    static func publicIPsObject(_ p: MCPSnapshot.PublicIPs) -> [String: Any] {
+        ["direct": publicIPObject(p.direct), "vpn": publicIPObject(p.vpn)]
     }
 
     static func statusResult(_ s: MCPSnapshot, privileged: PrivilegedRoute) -> [String: Any] {
@@ -662,7 +981,7 @@ final class MCPServer {
         case .disconnected, .disconnecting:
             break
         }
-        return [
+        var out: [String: Any] = [
             "state": s.phase.rawValue,
             "endpoint": endpoint,
             "profile": s.activeProfile.map { $0.name as Any } ?? NSNull(),
@@ -671,6 +990,8 @@ final class MCPServer {
             "app_version": s.appVersion,
             "app_build": s.appBuild,
         ]
+        if let both = s.publicIPs { out["public_ips"] = publicIPsObject(both) }
+        return out
     }
 
     static func endpointsResult(_ s: MCPSnapshot) -> [String: Any] {

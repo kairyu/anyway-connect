@@ -63,8 +63,8 @@ let proxyRuleTools = ["get_proxy_rules", "add_proxy_rules", "remove_proxy_rules"
                       "set_proxy_default_action"]
 eq(MCPCore.tools.map { $0["name"] as! String }, MCPOp.allCases.map { $0.rawValue },
    "tools/list names every wire op, in the same order")
-eq(Array(MCPCore.tools.map { $0["name"] as! String }.suffix(10)), routingTools + proxyRuleTools,
-   "the five routing tools, then the five proxy rule tools, come last")
+eq(Array(MCPCore.tools.map { $0["name"] as! String }.suffix(11)), routingTools + proxyRuleTools + ["check_route"],
+   "the five routing tools, the five proxy rule tools, then check_route come last")
 for name in routingTools + proxyRuleTools {
     let t = toolsByName[name] ?? [:]
     let ins = t["inputSchema"] as? [String: Any] ?? [:]
@@ -1131,8 +1131,9 @@ let wantCategory: [String: MCPToolCategory] = [
     "connect": .control, "disconnect": .control,
     "get_proxy_rules": .read, "add_proxy_rules": .settings, "remove_proxy_rules": .settings,
     "move_proxy_rule": .settings, "set_proxy_default_action": .settings,
+    "check_route": .read,
 ]
-eq(MCPOp.allCases.count, 17, "MCPOp has exactly seventeen tools")
+eq(MCPOp.allCases.count, 18, "MCPOp has exactly eighteen tools")
 eq(Set(MCPOp.allCases.map(\.rawValue)), Set(wantCategory.keys), "the table names every tool")
 for op in MCPOp.allCases { eq(op.category, wantCategory[op.rawValue], "\(op.rawValue) is \(wantCategory[op.rawValue].map { "\($0)" } ?? "?")") }
 eq(MCPToolCategory.allCases.map(\.displayName), ["Read", "Change settings", "Control"], "category display names")
@@ -1179,7 +1180,7 @@ check(!custom.permits(.disconnect) && !custom.permits(.getLogs), "and nothing el
 eq(MCPAccess(level: .custom, tools: ["future_tool"]).allowedOps, [], "an unknown name never grants")
 eq(custom.adding(.disconnect), MCPAccess(level: .custom, tools: ["connect", "disconnect", "future_tool", "get_status"]),
    "adding keeps the Custom tools, unknown names included, plus the tool")
-eq(MCPAccess.readOnly.adding(.connect).tools, ["connect", "get_logs", "get_proxy_rules", "get_routing", "get_status", "list_endpoints"],
+eq(MCPAccess.readOnly.adding(.connect).tools, ["check_route", "connect", "get_logs", "get_proxy_rules", "get_routing", "get_status", "list_endpoints"],
    "adding to Read only: Custom with the read tools plus the tool")
 eq(MCPAccess.readOnly.adding(.connect).level, .custom, "and it is Custom")
 eq(MCPAccess.notAllowed.adding(.getStatus).tools, ["get_status"], "adding to Not allowed: just the tool")
@@ -1370,7 +1371,8 @@ try! permStore().save([
     MCPApprovalRecord(host: newcomer, access: MCPAccess(level: .custom, tools: ["get_status", "list_endpoints", "get_routing"]), at: t0),
 ])
 var older = try! JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: permPath))) as! [String: Any]
-older["knownTools"] = MCPOp.allCases.map(\.rawValue).filter { $0 != "get_logs" && $0 != "connect" && !proxyRuleTools.contains($0) }
+older["knownTools"] = MCPOp.allCases.map(\.rawValue).filter { $0 != "get_logs" && $0 != "connect" && $0 != "check_route"
+                                                              && !proxyRuleTools.contains($0) }
     + ["future_tool"]
 var olderClients = older["clients"] as! [[String: Any]]
 for i in olderClients.indices where (olderClients[i]["key"] as? String) == newcomer.key {
@@ -1382,6 +1384,7 @@ let ruled = permStore().load()
 eq(ruled.problems, [], "the older file loads")
 check(ruled.records[kiro.key]?.access.permits(.getLogs) == true, "load: a Custom client with every known read tool gets the new read tool")
 check(ruled.records[claude.key]?.access.permits(.getLogs) == false, "load: one missing a known read tool does not")
+check(ruled.records[kiro.key]?.access.permits(.checkRoute) == true, "load: check_route arrives the same way as a new read tool")
 check(ruled.records[kiro.key]?.access.permits(.connect) == false, "load: no known control tool allowed -> the new control tool is denied")
 check(ruled.records[newcomer.key]?.access.permits(.connect) == true, "load: every known control tool allowed -> the new one is added")
 let keepStore = permStore()
@@ -1489,7 +1492,7 @@ now = t0
 w = call(g, kiro, .connect)
 p.answerEscalation(kiro.key, .connect, .always)
 eq(w.v, .allowed, "Always Allow: the waiting call is allowed")
-let wantAlways = MCPAccess(level: .custom, tools: ["connect", "get_logs", "get_proxy_rules", "get_routing", "get_status", "list_endpoints"])
+let wantAlways = MCPAccess(level: .custom, tools: ["check_route", "connect", "get_logs", "get_proxy_rules", "get_routing", "get_status", "list_endpoints"])
 eq(g.records.first?.access, wantAlways, "the client becomes Custom: the read tools plus connect")
 eq(permStore().load().records[kiro.key]?.access, wantAlways, "saved to mcp-permissions.json")
 eq(MCPApprovalStore(path: storePath).load().records[kiro.key], nil, "and no longer listed in approved-hosts.json")
@@ -1993,5 +1996,115 @@ let sAlias = logOK(MCPServer.logResult(type: .helper, base: URL(fileURLWithPath:
 check(sAlias?["source"] as? String == "helper_previous" && sAlias?["session"] as? String == "1"
       && (sAlias?["lines"] as? [String])?.count == 1, "helper_previous reads the helper's session 1")
 resetLogDir()
+print("== check_route ==")
+do {
+    eq(argOK(.checkRoute, ["host": "Git.Corp.Example."]), .checkRoute(profile: nil, host: "git.corp.example"),
+       "check_route: lowercased, trailing dot dropped")
+    eq(argOK(.checkRoute, ["host": "10.1.2.3", "profile": "Work"]), .checkRoute(profile: "Work", host: "10.1.2.3"),
+       "check_route: an IPv4 address and a profile")
+    eq(argErr(.checkRoute, [:])?.message, "host is required", "check_route: host required")
+    eq(argErr(.checkRoute, ["host": 1])?.field, "host", "check_route: host must be a string")
+    for (bad, why) in [("*.corp.example", "pattern"), (".corp.example", "pattern"), ("10.0.0.0/8", "network"),
+                       ("fd00::1", "IPv6"), ("a b.example", "host name"), ("", "empty"), ("a..b", "host name")] {
+        check(argErr(.checkRoute, ["host": bad])?.message.contains(why) == true,
+              "check_route: '\(bad)' refused (\(argErr(.checkRoute, ["host": bad])?.message ?? "accepted"))")
+    }
+    eq(argErr(.checkRoute, ["host": "a.example", "mode": "include"])?.message, "unknown argument 'mode'",
+       "check_route: no mode argument")
+    eq(MCPOp.checkRoute.category, .read, "check_route is a read tool")
+    check(MCPAccess.readOnly.permits(.checkRoute), "Read only permits check_route")
+    eq(annot("check_route"), [true, false, true, true], "check_route annotations: read-only, open world (DNS)")
+    eq(required("check_route"), ["host"], "check_route: host required in the schema")
+    check(MCPCore.instructions.contains("check_route"), "the instructions mention check_route")
+
+    // Include mode, not connected: the settings alone.
+    let inc = MCPRoutingSettings(mode: .include, exclude: ["192.168.1.0/24"], include: ["*.corp.example", "10.0.0.0/8"],
+                                 localNetwork: true, proxyEnabled: true, proxyPort: 11080,
+                                 proxyRules: [ProxyRule(pattern: "git.corp.example", action: .proxy)], proxyDefault: .direct)
+    var c = MCPRouteCheck.evaluate(host: "git.corp.example", addresses: ["52.20.0.9"], settings: inc, live: nil, kernel: nil)
+    eq(c, [MCPRouteCheckAddress(address: "52.20.0.9", path: "vpn", expectedPath: "vpn", decidedBy: "list",
+                                entry: "*.corp.example", route: nil)], "include, offline: a name under a listed domain goes through the VPN")
+    c = MCPRouteCheck.evaluate(host: "example.org", addresses: ["93.184.216.34"], settings: inc, live: nil, kernel: nil)
+    eq(c.first?.path, "direct", "include, offline: an unlisted name goes direct")
+    eq(c.first?.decidedBy, "default", "include, offline: by the mode's default")
+    eq(MCPRouteCheck.evaluate(host: "10.1.2.3", addresses: ["10.1.2.3"], settings: inc, live: nil, kernel: nil).first?.entry,
+       "10.0.0.0/8", "include, offline: an address inside a listed network")
+    eq(MCPRouteCheck.coveringDomain("corp.example", inc.include), "*.corp.example", "a wildcard entry covers its apex")
+    eq(MCPRouteCheck.coveringDomain("xcorp.example", inc.include), nil, "a suffix that isn't a parent domain doesn't match")
+    // Exclude mode: the list is direct, everything else through the VPN.
+    var ex = inc
+    ex.mode = .exclude
+    ex.exclude = ["github.com", "192.168.1.0/24"]
+    eq(MCPRouteCheck.evaluate(host: "api.github.com", addresses: ["20.27.177.116"], settings: ex, live: nil, kernel: nil).first?.path,
+       "direct", "exclude, offline: a name under an excluded domain goes direct")
+    eq(MCPRouteCheck.evaluate(host: "intranet.example", addresses: ["10.9.9.9"], settings: ex, live: nil, kernel: nil).first?.path,
+       "vpn", "exclude, offline: anything else goes through the VPN")
+
+    // Connected: the routing table decides, the session routes say why.
+    let rows = [MCPSessionRoute(destination: "52.20.0.9/32", path: "vpn", owner: "*.corp.example (git.corp.example)",
+                                state: "in_place", added: nil, addedSource: "first_answer", lastAnswer: nil),
+                MCPSessionRoute(destination: "172.17.0.0/16", path: "vpn", owner: "Server", state: "in_place",
+                                added: nil, addedSource: "session_start", lastAnswer: nil),
+                MCPSessionRoute(destination: "10.9.0.53/32", path: "vpn", owner: "VPN DNS", state: "in_place",
+                                added: nil, addedSource: "session_start", lastAnswer: nil),
+                MCPSessionRoute(destination: "0.0.0.0/0", path: "vpn", owner: "Scoped default", state: "in_place",
+                                added: nil, addedSource: "session_start", lastAnswer: nil)]
+    let kernel = [MCPKernelRoute(destination: "0.0.0.0/0", netif: "en0", scoped: false),
+                  MCPKernelRoute(destination: "0.0.0.0/0", netif: "utun4", scoped: true),
+                  MCPKernelRoute(destination: "10.0.0.0/8", netif: "utun4", scoped: false),
+                  MCPKernelRoute(destination: "172.17.0.0/16", netif: "utun4", scoped: false),
+                  MCPKernelRoute(destination: "10.9.0.53/32", netif: "utun4", scoped: false),
+                  MCPKernelRoute(destination: "52.20.0.9/32", netif: "utun4", scoped: false),
+                  MCPKernelRoute(destination: "52.20.0.10/32", netif: "utun4", scoped: false)]
+    let live = MCPRouteCheckLive(tundev: "utun4", mode: .include, rows: rows)
+    c = MCPRouteCheck.evaluate(host: "git.corp.example", addresses: ["52.20.0.9"], settings: inc, live: live, kernel: kernel)
+    eq(c, [MCPRouteCheckAddress(address: "52.20.0.9", path: "vpn", expectedPath: "vpn", decidedBy: "list",
+                                entry: "*.corp.example", route: "52.20.0.9/32")], "connected: a listed domain's /32 on the utun")
+    c = MCPRouteCheck.evaluate(host: "build.corp.example", addresses: ["52.20.0.10"], settings: inc, live: live, kernel: kernel)
+    eq([c.first?.decidedBy, c.first?.entry, c.first?.route], ["list", "*.corp.example", "52.20.0.10/32"],
+       "connected: a new /32 the Routes tab hasn't picked up yet still reads as the list's")
+    c = MCPRouteCheck.evaluate(host: "172.17.4.4", addresses: ["172.17.4.4"], settings: inc, live: live, kernel: kernel)
+    eq([c.first?.path, c.first?.expectedPath, c.first?.decidedBy, c.first?.entry], ["vpn", "direct", "server", "Server"],
+       "connected: a server-pushed route takes an unlisted address through the VPN")
+    eq(MCPRouteCheck.evaluate(host: "10.9.0.53", addresses: ["10.9.0.53"], settings: inc, live: live, kernel: kernel).first?.decidedBy,
+       "vpn_dns", "connected: the VPN DNS server's own route")
+    c = MCPRouteCheck.evaluate(host: "example.org", addresses: ["93.184.216.34"], settings: inc, live: live, kernel: kernel)
+    eq([c.first?.path, c.first?.decidedBy, c.first?.route], ["direct", "default", "0.0.0.0/0"],
+       "connected: the scoped default is ignored, the physical default carries an unlisted host")
+    var saved = inc
+    saved.mode = .exclude
+    eq(MCPRouteCheck.evaluate(host: "example.org", addresses: ["93.184.216.34"], settings: saved, live: live, kernel: kernel).first?.expectedPath,
+       "direct", "connected: expectations follow the session's mode, not a saved switch")
+
+    // The result object and its message.
+    var o = MCPRoutingTools.routeCheckResult(host: "git.corp.example", id: "p1", name: "Work", active: true, settings: inc,
+                                             live: live, kernel: kernel, addresses: ["52.20.0.9"], resolveError: nil)
+    matchesOutput("check_route", o, "check_route connected")
+    eq(o["path"] as? String, "vpn", "result: path")
+    eq(o["connected"] as? Bool, true, "result: connected")
+    eq(o["name_entry"] as? String, "*.corp.example", "result: the name's entry")
+    eq((o["local_proxy"] as? [String: Any])?["rule"] as? String, "git.corp.example", "result: the proxy rule that matched")
+    eq(o["message"] as? String, "git.corp.example goes through the VPN: the Include list's entry *.corp.example covers it.",
+       "result: message")
+    o = MCPRoutingTools.routeCheckResult(host: "nowhere.invalid", id: "p1", name: "Work", active: true, settings: inc,
+                                         live: nil, kernel: nil, addresses: [], resolveError: "not known")
+    matchesOutput("check_route", o, "check_route unresolved, offline")
+    eq(o["path"] as? String, "direct", "unresolved, offline: the name's own entry (none) decides")
+    check((o["message"] as? String)?.contains("would go direct") == true && (o["message"] as? String)?.contains("didn't resolve") == true
+          && (o["message"] as? String)?.contains("Not connected") == true, "unresolved, offline: the message says all three")
+    o = MCPRoutingTools.routeCheckResult(host: "split.example", id: "p1", name: "Work", active: true, settings: inc,
+                                         live: live, kernel: kernel, addresses: ["52.20.0.9", "93.184.216.34"], resolveError: nil)
+    eq(o["path"] as? String, "mixed", "two addresses on two paths: mixed")
+    check((o["message"] as? String)?.contains("differs from the settings for 52.20.0.9") == true,
+          "mixed: the message names the address the table routes differently (\(o["message"] as? String ?? ""))")
+    o = MCPRoutingTools.routeCheckResult(host: "10.9.0.53", id: "p1", name: "Work", active: true, settings: inc,
+                                         live: live, kernel: kernel, addresses: ["10.9.0.53"], resolveError: nil)
+    check((o["message"] as? String)?.contains("differs") == false,
+          "an explained difference (the VPN DNS route) isn't flagged (\(o["message"] as? String ?? ""))")
+    // The resolver: localhost answers without the network; an invalid name fails fast.
+    eq(try? HostResolver.ipv4("localhost").get(), ["127.0.0.1"], "resolver: localhost")
+    if case .failure = HostResolver.ipv4("nowhere.invalid", timeout: 5) { check(true, "resolver: .invalid fails") }
+    else { check(false, "resolver: .invalid fails") }
+}
 print("== RESULT: \(passed) passed, \(failed) failed ==")
 exit(failed == 0 ? 0 : 1)

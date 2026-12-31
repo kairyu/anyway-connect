@@ -55,6 +55,15 @@ protocol MCPAppControl: AnyObject {
     /// Status ▸ Routes for the connected session, when `profileID` is its profile; nil
     /// otherwise.
     func mcpSessionRoutes(profileID: String) -> [MCPSessionRoute]?
+    /// check_route's view of the connected session, when `profileID` is its profile.
+    func mcpRouteCheckLive(profileID: String) -> MCPRouteCheckLive?
+    /// The routing table's IPv4 rows. Called on the MCP work queue: reads the table
+    /// afresh and touches no app state.
+    func mcpKernelRoutes() -> [MCPKernelRoute]?
+    /// The IPv4 addresses a name resolves to, as an app's lookup gets them (which, for a
+    /// listed domain, goes through the route owner and installs its route first). Called
+    /// on the MCP work queue.
+    func mcpResolve(_ host: String) -> Result<[String], ResolveError>
 }
 
 /// A read-only view of the app's state, built without side effects.
@@ -628,6 +637,8 @@ final class MCPServer {
 
         case .getProxyRules(let selector):
             completion(getProxyRules(selector, snap, control))
+        case .checkRoute(let selector, let host):
+            checkRoute(selector, host: host, snap, control, completion: completion)
 
         case .addProxyRules(let selector, let rules):
             var typed: [ProxyRule] = []
@@ -682,6 +693,38 @@ final class MCPServer {
             sessionRoutes: control.mcpSessionRoutes(profileID: p.id), fullSessionRoutes: sessionFull))
     }
 
+    /// Resolve the name and read the routing table off main, then answer from there.
+    private func checkRoute(_ selector: String?, host: String, _ snap: MCPSnapshot,
+                            _ control: MCPAppControl, completion: @escaping Completion) {
+        let i: Int
+        switch routingProfile(selector, snap) {
+        case .failure(let e): completion(.failure(e)); return
+        case .success(let x): i = x
+        }
+        let p = snap.profiles[i]
+        guard let settings = control.mcpRouting(profileID: p.id) else {
+            completion(fail("not_found", "The profile '\(MCPRoutingTools.quoted(p.name))' is gone")); return
+        }
+        let live = control.mcpRouteCheckLive(profileID: p.id)
+        let active = i == snap.activeProfileIndex
+        workQueue.async {
+            var addresses: [String] = []
+            var resolveError: String?
+            if MCPRouteCheck.ipv4(host) != nil {
+                addresses = [host]
+            } else {
+                switch control.mcpResolve(host) {
+                case .success(let a): addresses = a
+                case .failure(let e): resolveError = e.message
+                }
+            }
+            // After the lookup, so a listed domain's new route is in the table.
+            let kernel = live == nil ? nil : control.mcpKernelRoutes()
+            completion(.success(MCPRoutingTools.routeCheckResult(
+                host: host, id: p.id, name: p.name, active: active, settings: settings, live: live,
+                kernel: kernel, addresses: addresses, resolveError: resolveError)))
+        }
+    }
     /// Validate, save as Settings saves, then wait (without blocking main) for the
     /// live update that save triggers, up to MCPRoutingTools.liveWait.
     private func editRouting(_ selector: String?, _ edit: MCPRoutingEdit, _ snap: MCPSnapshot,

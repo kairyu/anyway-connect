@@ -651,3 +651,237 @@ enum MCPRoutingTools {
         MCPRoutingEditor.modeName(m ?? .exclude)
     }
 }
+// ── check_route ──────────────────────────────────────────────────────────────
+/// One non-IPv6 row of the routing table, as check_route needs it. Separate from
+/// RoutingStatus's KernelRoute so the MCP sources build without it.
+struct MCPKernelRoute: Equatable {
+    /// "a.b.c.d/len"; the default route is "0.0.0.0/0".
+    var destination: String
+    var netif: String
+    /// Flag I: used only by sockets bound to `netif`, so it never decides ordinary traffic.
+    var scoped: Bool
+}
+/// The connected session, when it runs on the profile asked about.
+struct MCPRouteCheckLive: Equatable {
+    var tundev: String
+    /// The mode the session started with, which a saved switch doesn't change until a reconnect.
+    var mode: SplitMode
+    /// Status ▸ Routes, as get_routing's session_routes.
+    var rows: [MCPSessionRoute]
+}
+struct MCPRouteCheckAddress: Equatable {
+    var address: String
+    /// "vpn" or "direct": the routing table's answer while connected, else what the settings would do.
+    var path: String
+    /// What the settings say for it.
+    var expectedPath: String
+    /// list, server, vpn_dns, vpn_gateway, local_network or default.
+    var decidedBy: String
+    /// The list entry (or the session route's owner) behind `decidedBy`; nil for default.
+    var entry: String?
+    /// The routing-table destination carrying it; nil when not connected.
+    var route: String?
+}
+enum MCPRouteCheck {
+    static func ipv4(_ s: String) -> UInt32? { SplitTunnelRules.ipv4Value(s) }
+    /// "a.b.c.d/len" (or a bare address) as base and length.
+    static func network(_ s: String) -> (base: UInt32, len: Int)? {
+        let p = s.split(separator: "/", omittingEmptySubsequences: false)
+        guard (1...2).contains(p.count), let a = ipv4(String(p[0])) else { return nil }
+        let len = p.count == 2 ? Int(p[1]) ?? -1 : 32
+        guard (0...32).contains(len) else { return nil }
+        return (a & mask(len), len)
+    }
+    static func mask(_ len: Int) -> UInt32 { len == 0 ? 0 : UInt32.max << UInt32(32 - len) }
+    static func contains(_ net: String, _ address: UInt32) -> Int? {
+        guard let n = network(net), address & mask(n.len) == n.base else { return nil }
+        return n.len
+    }
+    static func pathOf(_ m: SplitMode, listed: Bool) -> String {
+        (m == .include) == listed ? "vpn" : "direct"
+    }
+    /// The entry of `list` that covers the host name (the domain or one of its parents),
+    /// as written.
+    static func coveringDomain(_ host: String, _ list: [String]) -> String? {
+        for raw in list {
+            if case .success(.domain(let d, _)) = SplitTunnelRules.parse(raw), host == d || host.hasSuffix("." + d) {
+                return raw.trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
+    }
+    /// The entry of `list` whose network holds the address, the longest prefix first.
+    static func coveringNetwork(_ address: UInt32, _ list: [String]) -> String? {
+        var best: (String, Int)?
+        for raw in list {
+            if case .success(.cidr(let c)) = SplitTunnelRules.parse(raw), let l = contains(c, address),
+               l > (best?.1 ?? -1) { best = (raw.trimmingCharacters(in: .whitespaces), l) }
+        }
+        return best?.0
+    }
+    static let ownerKinds: [String: String] = ["Server": "server", "VPN DNS": "vpn_dns",
+                                               "VPN gateway": "vpn_gateway", "Local network": "local_network"]
+    /// Routes that only bound sockets use; never what ordinary traffic takes.
+    static let scopedOwners: Set<String> = ["Scoped default", "Local proxy (scoped)"]
+    static func evaluate(host: String, addresses: [String], settings: MCPRoutingSettings,
+                         live: MCPRouteCheckLive?, kernel: [MCPKernelRoute]?) -> [MCPRouteCheckAddress] {
+        let mode = live?.mode ?? settings.mode
+        let list = settings.list(mode)
+        let isName = ipv4(host) == nil
+        let nameEntry = isName ? coveringDomain(host, list) : nil
+        return addresses.compactMap { a in
+            guard let v = ipv4(a) else { return nil }
+            let entry = coveringNetwork(v, list) ?? nameEntry
+            let expected = pathOf(mode, listed: entry != nil)
+            var r = MCPRouteCheckAddress(address: a, path: expected, expectedPath: expected,
+                                         decidedBy: entry == nil ? "default" : "list", entry: entry, route: nil)
+            guard let live, let kernel else { return r }
+            // The kernel's choice: the longest non-scoped prefix holding the address.
+            var best: (MCPKernelRoute, Int)?
+            for k in kernel where !k.scoped {
+                if let l = contains(k.destination, v), l > (best?.1 ?? -1) { best = (k, l) }
+            }
+            guard let (route, _) = best else { return r }
+            r.route = route.destination
+            r.path = route.netif == live.tundev ? "vpn" : "direct"
+            // Why: the session route on that path that holds it, longest first.
+            var owner: (MCPSessionRoute, Int)?
+            for row in live.rows where row.path == r.path {
+                let first = row.owner.components(separatedBy: ", ").first ?? row.owner
+                guard !scopedOwners.contains(first), let l = contains(row.destination, v) else { continue }
+                if l > (owner?.1 ?? -1) { owner = (row, l) }
+            }
+            if let (row, _) = owner {
+                let first = row.owner.components(separatedBy: ", ").first ?? row.owner
+                r.decidedBy = ownerKinds[first] ?? "list"
+                r.entry = r.decidedBy == "list" ? (entry ?? first) : first
+            } else if entry != nil, r.path == expected {
+                // A listed domain's route the Routes tab hasn't picked up yet.
+                r.decidedBy = "list"
+            } else {
+                r.decidedBy = "default"
+                r.entry = nil
+            }
+            return r
+        }
+    }
+}
+extension MCPRoutingTools {
+    static func routeCheckResult(host: String, id: String, name: String, active: Bool,
+                                 settings: MCPRoutingSettings, live: MCPRouteCheckLive?,
+                                 kernel: [MCPKernelRoute]?, addresses: [String],
+                                 resolveError: String?) -> [String: Any] {
+        let checked = MCPRouteCheck.evaluate(host: host, addresses: addresses, settings: settings,
+                                             live: live, kernel: kernel)
+        let mode = live?.mode ?? settings.mode
+        let isName = MCPRouteCheck.ipv4(host) == nil
+        let nameEntry = isName ? MCPRouteCheck.coveringDomain(host, settings.list(mode)) : nil
+        let connected = live != nil && kernel != nil
+        let paths = Set(checked.map(\.path))
+        let path = paths.count == 1 ? paths.first! : paths.isEmpty
+            ? MCPRouteCheck.pathOf(mode, listed: nameEntry != nil) : "mixed"
+        let proxy = ProxyRuleSet(rules: settings.proxyRules, defaultAction: settings.proxyDefault).decide(host)
+        var proxyObj: [String: Any] = ["enabled": settings.proxyEnabled, "action": proxy.action.rawValue,
+                                       "reason": proxy.reasonText]
+        if case .rule(let i) = proxy.reason, settings.proxyRules.indices.contains(i) {
+            proxyObj["rule"] = ProxyRules.typed(settings.proxyRules[i].pattern)
+        }
+        var o: [String: Any] = [
+            "host": host,
+            "profile": profileObject(id: id, name: name, active: active),
+            "mode": mode.rawValue,
+            "connected": connected,
+            "path": path,
+            "name_entry": nameEntry.map { $0 as Any } ?? NSNull(),
+            "addresses": checked.map { c -> [String: Any] in
+                ["address": c.address, "path": c.path, "expected_path": c.expectedPath,
+                 "decided_by": c.decidedBy, "entry": c.entry.map { $0 as Any } ?? NSNull(),
+                 "route": c.route.map { $0 as Any } ?? NSNull()]
+            },
+            "local_proxy": proxyObj,
+        ]
+        if let resolveError { o["resolve_error"] = resolveError }
+        o["message"] = routeCheckMessage(host: host, mode: mode, path: path, nameEntry: nameEntry,
+                                         checked: checked, connected: connected, resolveError: resolveError)
+        return o
+    }
+    private static func where_(_ p: String) -> String {
+        p == "vpn" ? "through the VPN" : p == "direct" ? "direct, outside the VPN" : "partly through the VPN and partly direct"
+    }
+    static func routeCheckMessage(host: String, mode: SplitMode, path: String, nameEntry: String?,
+                                  checked: [MCPRouteCheckAddress], connected: Bool, resolveError: String?) -> String {
+        let m = MCPRoutingEditor.modeName(mode)
+        var parts: [String] = []
+        let verb = connected ? "goes" : "would go"
+        func reason(_ kind: String, _ entry: String?, _ route: String?) -> String {
+            switch kind {
+            case "list": return "the \(m) list's entry \(entry ?? host) covers it"
+            case "default": return "no \(m) list entry covers it, so \(m) mode's default applies"
+            default: return "the session's \(entry ?? kind) route \(route ?? "") covers it"
+            }
+        }
+        let why: String
+        if path == "mixed" {
+            why = "its addresses take different paths; see addresses"
+        } else if let c = checked.first {
+            why = reason(c.decidedBy, c.entry, c.route)
+        } else {
+            why = reason(nameEntry == nil ? "default" : "list", nameEntry, nil)
+        }
+        parts.append("\(host) \(verb) \(where_(path)): \(why).")
+        if !connected {
+            parts.append("Not connected on this profile, so this is what the saved settings would do; "
+                         + "the server's routes are only known once connected.")
+        }
+        // A server, VPN DNS, gateway or local network route already says why; only an
+        // address the settings and the table disagree on without one is worth flagging.
+        let off = checked.filter { $0.path != $0.expectedPath && ($0.decidedBy == "list" || $0.decidedBy == "default") }
+        if connected, !off.isEmpty {
+            parts.append("The routing table differs from the settings for " + off.map(\.address).joined(separator: ", ")
+                         + " (a route not yet in place or not yet removed).")
+        }
+        if let resolveError { parts.append("The name didn't resolve (\(resolveError)), so only the name's list entry was checked.") }
+        return parts.joined(separator: " ")
+    }
+}
+/// getaddrinfo for IPv4, with a deadline: a name the system resolver can't answer must
+/// not hold an MCP call for the resolver's own 30 s.
+struct ResolveError: Error, Equatable { var message: String }
+enum HostResolver {
+    static let timeout: TimeInterval = 5
+    static let maxAddresses = 8
+    static func ipv4(_ host: String, timeout: TimeInterval = timeout) -> Result<[String], ResolveError> {
+        final class Box: @unchecked Sendable { var result: Result<[String], ResolveError> = .failure(.init(message: "timed out")) }
+        let box = Box()
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            var hints = addrinfo()
+            hints.ai_family = AF_INET
+            hints.ai_socktype = SOCK_STREAM
+            var res: UnsafeMutablePointer<addrinfo>?
+            let rc = getaddrinfo(host, nil, &hints, &res)
+            var out: [String] = []
+            if rc == 0 {
+                var p = res
+                while let ai = p {
+                    if let sa = ai.pointee.ai_addr, ai.pointee.ai_family == AF_INET {
+                        var sin = sockaddr_in()
+                        memcpy(&sin, sa, MemoryLayout<sockaddr_in>.size)
+                        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                        inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN))
+                        let a = String(cString: buf)
+                        if !out.contains(a) { out.append(a) }
+                    }
+                    p = ai.pointee.ai_next
+                }
+                freeaddrinfo(res)
+                box.result = out.isEmpty ? .failure(.init(message: "no IPv4 address")) : .success(Array(out.prefix(maxAddresses)))
+            } else {
+                box.result = .failure(.init(message: String(cString: gai_strerror(rc))))
+            }
+            done.signal()
+        }
+        if done.wait(timeout: .now() + timeout) == .timedOut { return .failure(.init(message: "timed out after \(Int(timeout)) s")) }
+        return box.result
+    }
+}

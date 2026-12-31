@@ -54,6 +54,18 @@ enum SupportFileRefresh {
         return .refreshSupportFiles
     }
 
+    /// What fixes a connect refused for stale privileged files, asked for there and then:
+    /// the same policy as `decide` without its once-per-build and dev-build guards, since
+    /// the user is trying to connect now. nil when there is nothing installed to update
+    /// (a privileged method was never set up; Settings is where to choose one).
+    static func repair(_ s: Snapshot) -> Action? {
+        guard s.filesInstalled || s.daemonEnabled || s.rootHelperPresent else { return nil }
+        let filesStale = !s.filesInstalled || !s.filesMatch
+        if s.daemonOutdated && s.tunnelUp { return .deferUntilDisconnected }
+        if s.daemonEnabled { return .refreshDaemon(supportFiles: filesStale, reregister: s.daemonOutdated) }
+        if s.rootHelperPresent { return .refreshRootHelper }
+        return .refreshSupportFiles
+    }
     /// Reads the system through the calls Settings and the menu already make; no new
     /// probe. Blocks (an XPC call with a short timeout and `sudo -n … version`), so it
     /// runs off the main thread.

@@ -42,6 +42,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Which AI assistant hosts the user allowed or declined. Shared by the server and
     /// the AI Assistants tab.
     var mcpApprovals: MCPHostApprovals?
+    /// The last connect's failure, shown in the menu until the next attempt; nil after a
+    /// success or a disconnect.
+    var lastConnectFailure: String? { didSet { if lastConnectFailure != oldValue { rebuildMenu() } } }
     /// Asks once per new build to refresh stale root-owned files; see SupportFileRefresh.
     var supportRefresh: SupportFileRefresh.Coordinator?
     /// The Local VPN proxy. Listens only while the active profile's switch is on;
@@ -74,6 +77,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// read as one more public IP row beside the globe there.
     static let gatewaySymbol = "externaldrive.connected.to.line.below"
     static func gatewayTitle(_ host: String) -> String { "Gateway: \(host)" }
+    /// The menu's row for the last failed connect: one line, the full text in its tooltip.
+    static func connectFailedTitle(_ message: String) -> String {
+        let line = message.split(separator: "\n").first.map(String.init) ?? message
+        return "Connect failed: " + (line.count > 60 ? String(line.prefix(59)) + "…" : line)
+    }
     static let reconnectKey = "d"
     static let reconnectModifiers: NSEvent.ModifierFlags = [.command, .shift]
     /// The top-level menu on screen, if any. Not necessarily `statusItem.menu`, which a
@@ -811,14 +819,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // leaves 1.5pt of margin top and bottom.
     private static var warnedAboutMissingIcon = false
 
-    private static let iconCanvas = NSSize(width: 21, height: 19)
+    /// 27 wide so the globe sits in the middle in every state: the badge hangs 6pt
+    /// past the globe's right edge, so the canvas carries 6pt of empty space on the
+    /// left to match.
+    static let iconCanvas = NSSize(width: 27, height: 19)
 
     /// Height AND width of the globe's visible ink. Not a box to squeeze it into: the
     /// old code drew globe@15 (15pt of ink in a ~17pt padded box) into a 15pt rect,
     /// scaling it down to 12.50x13.25 of actual ink. Drawing at natural size recovers
     /// the full 15pt. 16 is deliberately avoided — SF Symbols' optical variant makes
     /// the globe's ink 16.88 wide there, visibly non-square.
-    private static let globeInk: CGFloat = 15
+    static let globeInk: CGFloat = 15
     /// Bottom-left corner of that ink. Ink therefore spans 0...15 and 2...17.
     ///
     /// y=2 rather than 4 so the globe is centred in the canvas (2 + 15/2 == 19/2), and
@@ -828,12 +839,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// canvas, which the 22pt button clips — so the badge necessarily overlaps the globe
     /// a little more. That costs only ~2% of the globe's ink, because the badge covers
     /// the globe's edge where there is barely any.
-    private static let globeInkOrigin = NSPoint(x: 0, y: 2)
+    ///
+    /// Horizontally it is centred by its ink's middle (x = 13.5), in every state: the
+    /// badge is drawn over it without moving it, so changing state never shifts the
+    /// globe. For a square 15pt ink that is x 6...21; only `y` here is used.
+    static let globeInkOrigin = NSPoint(x: 6, y: 2)
 
     // Diameter of the badge's visible disc, not of a bounding box — see the note on
     // symbol padding in globeIcon(badge:describing:).
     private static let badgeDiameter: CGFloat = 12
-    private static let badgeCenter = NSPoint(x: 15, y: 6)
+    /// On the globe's right edge (6 + 15), as before the globe was centred.
+    private static let badgeCenter = NSPoint(x: 21, y: 6)
     private static let badgeRing: CGFloat = 1.0
     private static let badgeDisc = NSRect(x: badgeCenter.x - badgeDiameter / 2,
                                          y: badgeCenter.y - badgeDiameter / 2,
@@ -896,22 +912,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .connecting:   return globeIcon(badge: .symbol("ellipsis.circle.fill"),
                                              describing: "Connecting")
         case .connected:    return globeIcon(badge: .lock, describing: "Connected")
-        // No fourth badge, deliberately. A disconnect keeps whatever appearance the
-        // connection already had, because for as long as the teardown runs THE TUNNEL
-        // IS STILL UP — `state` is still `.connected` until the poll after it lands,
-        // and traffic is still going through it. The connecting ellipsis said the
-        // opposite of the truth here: "not protected yet, wait", when the user is in
-        // fact still protected and about to stop being. Inventing a third badge would
-        // buy a distinction the menu already draws in words ("Working…") at the cost
-        // of a glyph nobody has learnt, and would have to be told apart from the
-        // ellipsis at 12pt in the corner of a 19pt globe.
-        //
-        // Derived from `state` rather than hardcoded to the lock, so the one path that
-        // can reach here with the tunnel already gone shows "disconnected" instead of
-        // claiming a lock that no longer holds.
-        case .disconnecting:
-            if case .connected = state { return globeIcon(badge: .lock, describing: "Disconnecting") }
-            return globeIcon(badge: .none, describing: "Disconnecting")
+        // The connecting ellipsis, for "working on it" in either direction: a teardown
+        // showing the lock until the poll after it lands gave no sign that the click
+        // had done anything.
+        case .disconnecting: return globeIcon(badge: .symbol("ellipsis.circle.fill"),
+                                              describing: "Disconnecting")
         }
     }
 
@@ -921,7 +926,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // the padded box — starts at globeInkOrigin.
         let gk = Self.globeInk / globe.ink.height
         let gSize = globe.image.size
-        let globeRect = NSRect(x: Self.globeInkOrigin.x - globe.ink.minX * gk,
+        // Horizontally by the ink's middle, not its left edge: the globe isn't square
+        // on every macOS (the CI runners' is 14pt wide at 15pt tall), so placing its left
+        // edge at x=6 left it off centre there.
+        let globeRect = NSRect(x: Self.iconCanvas.width / 2 - globe.ink.midX * gk,
                                y: Self.globeInkOrigin.y - globe.ink.minY * gk,
                                width: gSize.width * gk, height: gSize.height * gk)
         // A ".circle.fill" badge carries its own solid disc with the glyph in negative
@@ -1047,7 +1055,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if splitSession != nil, VPNRunner.shared.loadLiveRecord()?.routeOwner == true {
             ownerLost = !RouteOwnerProbe.alive()
         }
-        liveSplit.refreshed(ready: ready, disconnected: disconnected, ownerLost: ownerLost)
+        liveSplit.refreshed(ready: ready, disconnected: disconnected, ownerLost: ownerLost,
+                            session: splitSession?.vpnpid)
         if disconnected { setLiveNote(nil); liveLog.disconnected(); routingInputs = nil }
         // The route owner being down outranks domain routing: none of the list is applied.
         if let s = splitSession, s.routeOwner == false || s.dnsroute == .failed, dnsrouteNotifiedPID != s.vpnpid {
@@ -1274,6 +1283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         publicIP.networkChanging()
         startBusyWatchdog(.connect)
         let name = label(key, in: profile)
+        lastConnectFailure = nil
         notify("Connecting to \(name)… complete SSO in the browser.")
         runner.connect(profile: profile, endpointKey: key, force: true) { [weak self] result in
             guard let self = self else { return }
@@ -1283,6 +1293,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.connectingProfileID = nil
             self.notify(result.ok ? "Connected: \(name)"
                                   : "Connect failed: \(result.message)")
+            // Kept for the menu too: a notification alone is easy to miss, and when
+            // notifications are off a failed connect looked like nothing happened.
+            self.lastConnectFailure = result.ok ? nil : result.message
             self.refresh()
             // After refresh(), so the lookup starts from the state just observed. Also
             // on failure: a failed connect can still have touched the routes.
@@ -1293,9 +1306,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !result.ok, !result.advertisedGroups.isEmpty {
                 self.offerAuthGroupFix(result, profileID: profile.id)
             }
+            if !result.ok, result.needsPrivilegedUpdate {
+                self.offerPrivilegedUpdate(key: key, profile: profile)
+            }
         }
     }
 
+    /// A connect refused because the root-owned files are older than this build: say so,
+    /// and offer the same update Settings ▸ General runs, then the connect again.
+    private func offerPrivilegedUpdate(key: String, profile: Profile) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let action = SupportFileRefresh.repair(SupportFileRefresh.snapshot())
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let a = NSAlert()
+                a.alertStyle = .warning
+                a.messageText = "Couldn't connect: the privileged helper needs updating"
+                switch action {
+                case nil:
+                    a.informativeText = "Include mode needs AnywayConnect's privileged helper, which isn't "
+                        + "installed. Install it in Settings ▸ General ▸ Privileged helper."
+                    a.addButton(withTitle: "Open Settings")
+                    a.addButton(withTitle: "Cancel")
+                case .deferUntilDisconnected?:
+                    a.informativeText = "Include mode needs the privileged files from this version of "
+                        + "AnywayConnect. Update them in Settings ▸ General once the VPN is disconnected."
+                    a.addButton(withTitle: "Open Settings")
+                    a.addButton(withTitle: "Cancel")
+                case let action?:
+                    a.informativeText = "Include mode needs the privileged files from this version of "
+                        + "AnywayConnect, and this Mac still has the ones an earlier version installed. "
+                        + "Updating asks for an administrator password once."
+                    a.addButton(withTitle: "Update and Connect")
+                    a.addButton(withTitle: "Open Settings")
+                    a.addButton(withTitle: "Cancel")
+                    NSApp.activate()
+                    switch a.runModal() {
+                    case .alertFirstButtonReturn: self.runPrivilegedUpdate(action, thenConnect: key, profile: profile)
+                    case .alertSecondButtonReturn: self.openSettings()
+                    default: break
+                    }
+                    return
+                }
+                NSApp.activate()
+                if a.runModal() == .alertFirstButtonReturn { self.openSettings() }
+            }
+        }
+    }
+    private func runPrivilegedUpdate(_ action: SupportFileRefresh.Action, thenConnect key: String, profile: Profile) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            var failure: String?
+            do { try SupportFileRefresh.perform(action) }
+            catch PrivilegedInstaller.Failure.cancelled { failure = "" }
+            catch { failure = error.localizedDescription }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.settingsWC?.general.refreshHelperStatus()
+                switch failure {
+                case nil:
+                    // perform() invalidates the caches on main; connect after that lands.
+                    DispatchQueue.main.async { self.startConnect(key, profile: profile) }
+                case ""?:
+                    break   // the user cancelled the password panel
+                case let f?:
+                    let a = NSAlert()
+                    a.alertStyle = .warning
+                    a.messageText = "Couldn't update the privileged helper"
+                    a.informativeText = f
+                    a.runModal()
+                }
+            }
+        }
+    }
     /// Offer to save one of the groups the gateway actually advertises.
     ///
     /// Saved onto the *endpoint*, not the profile, because the list came from that
@@ -1496,6 +1578,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         addDisabled(menu, statusTitle, Self.statusDot(statusColor))
         // The leading spaces these two used to carry are gone as well — the image column
         // already sets the left edge, and hand-made indents fought it.
+        if !busy, case .disconnected = state, let f = lastConnectFailure {
+            let item = addDisabled(menu, Self.connectFailedTitle(f), sym("exclamationmark.triangle"))
+            item.toolTip = f
+        }
         if let p = profile { addDisabled(menu, "Profile: \(p.name)", sym("folder")) }
         if case let .connected(_, host) = state {
             addDisabled(menu, Self.gatewayTitle(host), sym(Self.gatewaySymbol))

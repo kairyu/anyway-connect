@@ -100,4 +100,12 @@ extension AppDelegate: MCPAppControl {
     func mcpSessionRoutes(profileID: String) -> [MCPSessionRoute]? {
         sessionRouteRows(profileID: profileID)?.map(MCPSessionRoute.init)
     }
+    func mcpRouteCheckLive(profileID: String) -> MCPRouteCheckLive? {
+        guard let rows = mcpSessionRoutes(profileID: profileID), let s = routingInputs?.session else { return nil }
+        return MCPRouteCheckLive(tundev: s.tundev, mode: routingInputs?.record?.mode ?? s.mode, rows: rows)
+    }
+    func mcpKernelRoutes() -> [MCPKernelRoute]? {
+        KernelRoutes.read()?.map { MCPKernelRoute(destination: $0.destination, netif: $0.netif, scoped: $0.isScoped) }
+    }
+    func mcpResolve(_ host: String) -> Result<[String], ResolveError> { HostResolver.ipv4(host) }
 }

@@ -182,6 +182,25 @@ final class StubControl: MCPAppControl {
                   added: start, addedSource: "session_start", lastAnswer: nil),
         ]
     }
+    // check_route: a fixed table matching mcpSessionRoutes, and fixed answers.
+    func mcpRouteCheckLive(profileID: String) -> MCPRouteCheckLive? {
+        guard let rows = mcpSessionRoutes(profileID: profileID), let session else { return nil }
+        return MCPRouteCheckLive(tundev: "utun9", mode: session.mode, rows: rows)
+    }
+    func mcpKernelRoutes() -> [MCPKernelRoute]? {
+        [.init(destination: "0.0.0.0/0", netif: "en0", scoped: false),
+         .init(destination: "0.0.0.0/0", netif: "utun9", scoped: true),
+         .init(destination: "10.0.0.0/8", netif: "utun9", scoped: false),
+         .init(destination: "10.20.0.0/16", netif: "utun9", scoped: false),
+         .init(destination: "52.20.0.1/32", netif: "utun9", scoped: false)]
+    }
+    func mcpResolve(_ host: String) -> Result<[String], ResolveError> {
+        switch host {
+        case "wiki.corp.example": return .success(["52.20.0.1"])
+        case "nowhere.invalid":   return .failure(.init(message: "nodename nor servname provided, or not known"))
+        default:                  return .success(["93.184.216.34"])
+        }
+    }
     var mcpSnapshot: MCPSnapshot {
         let phase: MCPSnapshot.Phase = busy
             ? (connectingKey != nil ? .connecting : .disconnecting)

@@ -68,7 +68,8 @@ final class MCPCore {
         + "include mode remove the include entry that covers it. An entry covers a domain and "
         + "all its subdomains, with no exceptions inside it, so removing a broad entry changes "
         + "every host under it; tell the user when it does. Call get_routing first for the "
-        + "mode and both lists. get_proxy_rules reads a profile's Local VPN proxy rules; add_proxy_rules, "
+        + "mode and both lists, and check_route to see where one host goes now and why, "
+        + "before and after a change. get_proxy_rules reads a profile's Local VPN proxy rules; add_proxy_rules, "
         + "remove_proxy_rules, move_proxy_rule and set_proxy_default_action change them, new "
         + "connections through the proxy follow the change at once, and these never touch the tunnel. AnywayConnect gives each app a permission level (Read only, Read "
         + "and change settings, Full control, or Custom per tool); each tool's category is in its "
@@ -760,6 +761,52 @@ final class MCPCore {
                 "message": ["type": "string"],
             ], required: ["changed", "profile", "rules", "default_action", "previous_default_action", "message"]),
              annotations: annotations(readOnly: false, destructive: true, idempotent: true, openWorld: false)),
+        tool(.checkRoute,
+             description: "Where one host's traffic goes and why: through the VPN or direct, for "
+                + "each IPv4 address the name resolves to. While connected on that profile the "
+                + "answer is the routing table's (path, with the route that carries it), and "
+                + "decided_by says why: list (an entry of the current mode's list, named in entry), "
+                + "server (a route the server pushed), vpn_dns, vpn_gateway, local_network, or "
+                + "default (no entry covers it: direct in include mode, through the VPN in exclude "
+                + "mode). expected_path is what the settings alone say. Not connected on that "
+                + "profile, it is what the saved settings would do, without the server's routes. "
+                + "The name is looked up as an app would, so a listed domain gets its route then. "
+                + "local_proxy says what the Local VPN proxy's rules decide for the same host, which "
+                + "only applies to apps set to use the proxy.",
+             input: object([
+                "profile": profileArg,
+                "host": ["type": "string", "minLength": 1, "maxLength": MCPArgs.hostMaxCharacters,
+                         "description": "One host name or IPv4 address, e.g. git.corp.example or 10.1.2.3; not a pattern or a network"],
+            ], required: ["host"]),
+             output: object([
+                "host": ["type": "string"],
+                "profile": routingProfileSchema,
+                "mode": modeSchema,
+                "connected": ["type": "boolean",
+                              "description": "Whether the answer comes from the connected session's routing table"],
+                "path": ["type": "string", "enum": ["vpn", "direct", "mixed"]],
+                "name_entry": ["type": ["string", "null"],
+                               "description": "The current mode's list entry covering the name, if any"],
+                "addresses": ["type": "array", "items": object([
+                    "address": ["type": "string"],
+                    "path": ["type": "string", "enum": ["vpn", "direct"]],
+                    "expected_path": ["type": "string", "enum": ["vpn", "direct"]],
+                    "decided_by": ["type": "string",
+                                   "enum": ["list", "server", "vpn_dns", "vpn_gateway", "local_network", "default"]],
+                    "entry": ["type": ["string", "null"]],
+                    "route": ["type": ["string", "null"]],
+                ], required: ["address", "path", "expected_path", "decided_by", "entry", "route"])],
+                "local_proxy": object([
+                    "enabled": ["type": "boolean"],
+                    "action": ["type": "string", "enum": ["proxy", "direct"]],
+                    "reason": ["type": "string"],
+                    "rule": ["type": "string"],
+                ], required: ["enabled", "action", "reason"]),
+                "resolve_error": ["type": "string"],
+                "message": ["type": "string"],
+            ], required: ["host", "profile", "mode", "connected", "path", "name_entry", "addresses",
+                          "local_proxy", "message"]),
+             annotations: annotations(readOnly: true, destructive: false, idempotent: true, openWorld: true)),
     ]
 
     // MARK: - Routing schemas

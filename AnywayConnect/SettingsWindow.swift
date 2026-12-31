@@ -1171,7 +1171,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         installText.setAccessibilityHelp(d.tooltip)
     }
 
-    private func refreshHelperStatus() {
+    func refreshHelperStatus() {
         guard isViewLoaded else { return }
         // Keep the popup showing the stored choice: it can be changed from either
         // side (here, or by a build that cannot use the daemon at all).

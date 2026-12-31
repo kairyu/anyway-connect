@@ -363,6 +363,93 @@ check(srun.events.count == 1 && sdel.busy, "disconnected: the 1.5 s settle, no c
 pump(1.4)
 check(srun.events == ["disconnect busy=true target=a/p2", "connect a p2 force=true busy=true target=a/p2"],
       "then startConnect: one forced connect to a in the session's profile p2, not the active p1 (\(srun.events))")
+print("== A connect refused for stale privileged files ==")
+do {
+    typealias S = SupportFileRefresh.Snapshot
+    func snap(files: Bool = true, match: Bool = false, daemon: Bool = true, outdated: Bool = false,
+              helper: Bool = false, tunnel: Bool = false) -> S {
+        S(filesInstalled: files, filesMatch: match, daemonEnabled: daemon, daemonOutdated: outdated,
+          rootHelperPresent: helper, tunnelUp: tunnel)
+    }
+    check(SupportFileRefresh.repair(snap()) == .refreshDaemon(supportFiles: true, reregister: false),
+          "daemon with stale files: copy the files, keep the registration")
+    check(SupportFileRefresh.repair(snap(match: true, outdated: true)) == .refreshDaemon(supportFiles: false, reregister: true),
+          "daemon too old: re-register it")
+    check(SupportFileRefresh.repair(snap(files: false, outdated: false)) == .refreshDaemon(supportFiles: true, reregister: false),
+          "daemon without its files (a brew upgrade removed them): install the files")
+    check(SupportFileRefresh.repair(snap(outdated: true, tunnel: true)) == .deferUntilDisconnected,
+          "re-registering with a tunnel up waits for a disconnect")
+    check(SupportFileRefresh.repair(snap(daemon: false, helper: true)) == .refreshRootHelper, "root helper: reinstall it")
+    check(SupportFileRefresh.repair(snap(files: false, daemon: false, helper: false)) == nil,
+          "nothing installed: nothing to update (Settings sets one up)")
+    check(SupportFileRefresh.decide(snap(), build: "9", lastHandledBuild: "9", updatesEnabled: true) == .none
+          && SupportFileRefresh.repair(snap()) != nil,
+          "the once-per-build launch prompt stays quiet, the connect-time repair still offers")
+    check(SupportFileRefresh.decide(snap(), build: "9", lastHandledBuild: nil, updatesEnabled: false) == .none
+          && SupportFileRefresh.repair(snap()) != nil, "and on a dev build too")
+    eq2(AppDelegate.connectFailedTitle("Include mode needs updated privileged files — click Update in Settings ▸ General"),
+        "Connect failed: Include mode needs updated privileged files — click Update …",
+        "the menu's failure row: one line, cut at 60 characters")
+    eq2(AppDelegate.connectFailedTitle("auth failed\nmore detail"), "Connect failed: auth failed", "only the first line")
+}
+print("== The menu bar icon ==")
+do {
+    let idel = AppDelegate()
+    func pixels(_ img: NSImage?) -> [UInt8] {
+        guard let img, let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 54, pixelsHigh: 38,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 54 * 4, bitsPerPixel: 32) else { return [] }
+        rep.size = AppDelegate.iconCanvas
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        img.draw(in: NSRect(origin: .zero, size: AppDelegate.iconCanvas))
+        NSGraphicsContext.restoreGraphicsState()
+        return Array(UnsafeBufferPointer(start: rep.bitmapData!, count: 54 * 38 * 4))
+    }
+    /// Columns that have ink, as (first, last) in pixels.
+    func inkColumns(_ px: [UInt8]) -> (Int, Int)? {
+        var cols: [Int] = []
+        for x in 0..<54 where (0..<38).contains(where: { px[($0 * 54 + x) * 4 + 3] > 8 }) { cols.append(x) }
+        return cols.isEmpty ? nil : (cols.first!, cols.last!)
+    }
+    func icon(busy: Bool, connectingKey: String?, connected: Bool) -> NSImage? {
+        idel.busy = busy
+        idel.connectingKey = connectingKey
+        idel.state = connected ? .connected(key: "a", host: "vpn.example.com") : .disconnected
+        return idel.iconImage()
+    }
+    let off = icon(busy: false, connectingKey: nil, connected: false)
+    let on = icon(busy: false, connectingKey: nil, connected: true)
+    let connecting = icon(busy: true, connectingKey: "a", connected: false)
+    let disconnecting = icon(busy: true, connectingKey: nil, connected: true)
+    let disconnectingGone = icon(busy: true, connectingKey: nil, connected: false)
+    check([off, on, connecting, disconnecting].allSatisfy { $0?.size == AppDelegate.iconCanvas && $0?.isTemplate == true },
+          "every state: the same canvas, a template image")
+    // The globe's own columns: its top rows (bitmap rows run top-down), above where the
+    // badge reaches (it ends 12pt up, at pixel row 14).
+    func globeColumns(_ px: [UInt8]) -> (Int, Int)? {
+        var cols: [Int] = []
+        for x in 0..<54 where (4..<12).contains(where: { px[($0 * 54 + x) * 4 + 3] > 8 }) { cols.append(x) }
+        return cols.isEmpty ? nil : (cols.first!, cols.last!)
+    }
+    // Centred: the unbadged globe's whole ink. Stays put: the other states' top rows
+    // (above the badge) are the same columns as the unbadged globe's, whatever the
+    // OS's SF Symbols draw there.
+    if let (l, r) = inkColumns(pixels(off)), let top = globeColumns(pixels(off)) {
+        check(abs(l - (53 - r)) <= 1, "disconnected: the globe is centred (ink columns \(l)...\(r) of 0...53)")
+        for (name, img) in [("connected", on), ("connecting", connecting), ("disconnecting", disconnecting)] {
+            let g = globeColumns(pixels(img))
+            check(g.map { $0 == top } == true, "\(name): the globe stays where it is (\(g.map { "\($0.0)...\($0.1)" } ?? "none"))")
+        }
+    } else { check(false, "disconnected: the globe draws") }
+    if let (_, r) = inkColumns(pixels(on)) { check(r >= 50, "connected: the badge reaches the canvas's right side (last ink column \(r))") }
+    check(pixels(disconnecting) == pixels(connecting) && pixels(disconnectingGone) == pixels(connecting),
+          "disconnecting: the connecting ellipsis, with the tunnel up or already gone")
+    check(pixels(disconnecting) != pixels(on) && pixels(connecting) != pixels(off), "busy states differ from the settled ones")
+    check(disconnecting?.accessibilityDescription == "Disconnecting" && connecting?.accessibilityDescription == "Connecting",
+          "the two busy states keep their own spoken names (\(disconnecting?.accessibilityDescription ?? "nil"))")
+    idel.busy = false; idel.connectingKey = nil; idel.state = .disconnected
+}
 print("== Reconnect: the Routing tab's connecting profile ==")
 check(AppDelegate.connectingTarget(key: "a", profileID: sdel.connectingProfileID, profiles: profiles, activeProfileID: "p1") == "p2",
       "reconnecting a in p2 while p1 is active and holds a: p2 reads as connecting")

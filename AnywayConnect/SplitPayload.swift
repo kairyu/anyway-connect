@@ -385,6 +385,7 @@ enum LiveSplit {
 //
 // Main thread only, including `evaluate`'s `done`.
 final class LiveSplitScheduler {
+    private var lastSession: Int32?
     typealias Schedule = (_ delay: TimeInterval, _ block: @escaping () -> Void) -> (() -> Void)
     typealias Evaluate = (_ force: Bool, _ done: @escaping (_ retry: Bool) -> Void) -> Void
 
@@ -426,16 +427,24 @@ final class LiveSplitScheduler {
     ///   - ready: connected and not busy.
     ///   - disconnected: the tunnel is down; cancels a waiting evaluation.
     ///   - ownerLost: the session started with a route owner and it isn't running.
-    func refreshed(ready: Bool, disconnected: Bool, ownerLost: Bool) {
+    ///   - session: the session file's vpnpid, nil until the wrapper has written it.
+    ///     The app reads as connected as soon as openconnect runs, but the wrapper
+    ///     writes the session file only after its connect work (the DNS forwarder's
+    ///     pre-route, seconds in Include mode). An evaluation before that finds no
+    ///     session and reads as "needs reconnect", so the file appearing (or naming a
+    ///     new tunnel) evaluates again.
+    func refreshed(ready: Bool, disconnected: Bool, ownerLost: Bool, session: Int32? = nil) {
         let becameReady = ready && !self.ready
         self.ready = ready
+        let sessionAppeared = ready && session != nil && session != lastSession
+        lastSession = disconnected ? nil : session
         if disconnected {
             // Nothing is left to update; an evaluation already running finishes alone.
             cancel()
             pending = false
             pendingForce = false
         }
-        if becameReady {
+        if becameReady || sessionAppeared {
             retriesLeft = 1
             arm(after: debounce, force: false)
         }

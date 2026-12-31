@@ -37,15 +37,19 @@ The icon is a globe with a state badge:
 | Disconnected | none |
 | Connecting | `ellipsis.circle.fill` |
 | Connected | a padlock in a filled disc |
+| Disconnecting | `ellipsis.circle.fill`, as Connecting: the click is being acted on |
 
 The geometry is deliberate rather than incidental, because a menu bar icon is
 small enough that a fraction of a point is visible:
 
-- The canvas is 21 × 19pt, and the globe's **ink** is exactly 15 × 15pt. Sizing
+- The canvas is 27 × 19pt, and the globe's **ink** is exactly 15 × 15pt. Sizing
   by the symbol's reported box instead left it visibly smaller, because SF
   Symbols carry asymmetric padding around the glyph.
-- The globe is centred vertically by ink, not by box.
-- The badge is a 12pt disc centred on an integer point, (15, 6). An even
+- The globe is centred by ink, not by box, both ways (ink x 6...21, y 2...17), and
+  stays there in every state: the badge is drawn over its lower right without moving
+  it. The canvas is 6pt wider than the globe on each side for that, since the badge
+  hangs 6pt past the globe's right edge.
+- The badge is a 12pt disc centred on an integer point, (21, 6), the globe's right edge. An even
   diameter needs an integer centre or its edges land mid-pixel and blur.
 - The padlock is knocked out of the disc at 0.72 of its height. The stock
   `lock.circle.fill` gives its padlock only about half the disc — narrower than
@@ -1354,6 +1358,7 @@ the app that started the helper, that includes the tool; see
 | `remove_proxy_rules` | `patterns`: 1–20 strings of 1–255 characters (300 bytes); `profile` (optional) | no | yes | yes | no | `changed`, `profile`, `rules`, `default_action`, `removed`, `not_found`, `message` |
 | `move_proxy_rule` | `pattern`: 1–255 characters; `to`: integer 0–511, the 0-based index in the resulting list; `profile` (optional) | no | no | yes | no | `changed`, `profile`, `rules`, `default_action`, `from`, `to`, `message` |
 | `set_proxy_default_action` | `action`: proxy or direct; `profile` (optional) | no | yes | yes | no | `changed`, `profile`, `rules`, `default_action`, `previous_default_action`, `message` |
+| `check_route` | `host`: one host name or IPv4 address, 1–253 characters (lowercased, trailing dot dropped; no pattern, network or IPv6); `profile` (optional) | yes | no | yes | yes | `host`, `profile`, `mode`, `connected`, `path` (vpn, direct or mixed), `name_entry`, `addresses` (each {address, path, expected_path, decided_by, entry, route}), `local_proxy` {enabled, action, reason, rule?}, `resolve_error`?, `message` |
 
 `tools/list` is the same for every client and is not filtered by the client's level:
 the helper answers it without asking the app, levels can change in Settings at any time
@@ -1423,6 +1428,32 @@ network: Always direct" (`local_network`) and the Local VPN proxy. `profile` is 
 like `switch_profile`'s and defaults to the active profile. "Local network: Always
 direct" and the proxy port are read-only
 here; profiles, endpoints and the other settings are not reachable at all.
+
+`check_route` answers "where does this host's traffic go now, and why" in one call,
+so a client doesn't have to match list patterns and scan the session's routes itself.
+The name is looked up as an app would (getaddrinfo, IPv4, at most 8 addresses, a 5 s
+deadline), which for a listed domain goes through the route owner and installs its
+route first, as the app's own first connection would. Then, for each address:
+
+- **Connected on that profile:** the routing table decides. `path` is where the longest
+  non-scoped route holding the address points (the session's utun or not; the scoped
+  default the Local VPN proxy uses never counts), `route` is that route, and
+  `decided_by` is the Status ▸ Routes owner behind it: `list` (with the entry as
+  written), `server`, `vpn_dns`, `vpn_gateway`, `local_network`, or `default` when no
+  route of the session's covers it. A listed domain's `/32` that the Routes tab hasn't
+  picked up yet still reads as `list`. Expectations use the session's mode, not a mode
+  switch saved since.
+- **Not connected on it (or another profile):** what the saved settings would do:
+  `list` when an entry of the current mode's list covers the name or holds the address,
+  otherwise the mode's `default` (direct in Include, through the VPN in Exclude). The
+  server's routes aren't known until connected, and the message says so.
+
+`expected_path` is always the settings' answer, so a connected answer that differs is
+visible; the message flags it only when no session route explains it (a route not yet
+in place or not yet removed). A name that doesn't resolve still gets its entry's answer
+and a `resolve_error`. `local_proxy` adds the Local VPN proxy's decision for the same
+host (the matching rule, or the default), which only applies to apps set to use the
+proxy. It is a Read tool; its `openWorldHint` is true because it does a DNS lookup.
 
 - **Validation is Settings'.** Each entry has spaces and tabs trimmed and must pass
   `SplitTunnelRules.parse`, which is what `VPNRunner.isValidExceptionEntry` checks when
@@ -1640,7 +1671,7 @@ Claude Desktop 1.11847.5 was not running; its candidates (`Claude`, its helper a
 built from the same enum, so the list and the gate cannot disagree:
 | Tool | Category | Lowest level that includes it |
 | --- | --- | --- |
-| `get_status`, `list_endpoints`, `get_routing`, `get_logs`, `get_proxy_rules` | Read | Read only |
+| `get_status`, `list_endpoints`, `get_routing`, `get_logs`, `get_proxy_rules`, `check_route` | Read | Read only |
 | `switch_profile`, `add_routing_entries`, `remove_routing_entries`, `set_routing_mode`, `set_local_vpn_proxy`, `refresh_public_ip`, `add_proxy_rules`, `remove_proxy_rules`, `move_proxy_rule`, `set_proxy_default_action` | Change settings | Read and change settings |
 | `connect`, `disconnect` | Control | Full control |
 `refresh_public_ip` keeps `readOnlyHint: true` in its annotations (the hint is about
@@ -2023,6 +2054,16 @@ disconnected and idle. Only release builds ask. The check runs after any in-plac
 replacement, not only a Sparkle update, because a copied-over app leaves the files
 just as stale; after `brew upgrade` the cask's uninstall stanza has already removed
 them, so nothing is stale and nothing is asked.
+
+When a connect is refused because the files are stale (Include mode on files that
+predate it), the app asks there and then, whatever the build and whether the launch
+prompt was already answered: **Couldn't connect: the privileged helper needs
+updating**, with **Update and Connect** (the same installer, then the connect again),
+**Open Settings** and **Cancel**. Re-registering with a tunnel up and a helper that was
+never installed only offer Open Settings (`SupportFileRefresh.repair`). Every failed
+connect also leaves a **Connect failed: …** row at the top of the menu (the full
+message in its tooltip) until the next attempt, since the notification alone is easy
+to miss and invisible when notifications are off.
 
 Two known limits:
 

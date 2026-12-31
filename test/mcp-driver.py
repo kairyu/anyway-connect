@@ -33,7 +33,8 @@ META_C = "io.modelcontextprotocol/clientCapabilities"
 META_S = "io.modelcontextprotocol/serverInfo"
 TOOLS = ["get_status", "list_endpoints", "switch_profile", "connect", "disconnect", "refresh_public_ip", "get_logs",
          "get_routing", "add_routing_entries", "remove_routing_entries", "set_routing_mode", "set_local_vpn_proxy",
-         "get_proxy_rules", "add_proxy_rules", "remove_proxy_rules", "move_proxy_rule", "set_proxy_default_action"]
+         "get_proxy_rules", "add_proxy_rules", "remove_proxy_rules", "move_proxy_rule", "set_proxy_default_action",
+         "check_route"]
 ROUTING_WRITES = ["add_routing_entries", "remove_routing_entries", "set_routing_mode", "set_local_vpn_proxy"]
 # Proxy rule writes never touch the tunnel: no live_update, answered at once.
 PROXY_RULE_WRITES = ["add_proxy_rules", "remove_proxy_rules", "move_proxy_rule", "set_proxy_default_action"]
@@ -55,6 +56,8 @@ ANNOTATIONS = {
     "remove_proxy_rules":       (False, True, True, False),
     "move_proxy_rule":          (False, False, True, False),
     "set_proxy_default_action": (False, True, True, False),
+    # Open world: it looks the name up in DNS.
+    "check_route":              (True, False, True, True),
 }
 # Each tool's permission category (plan D1); tools/list carries it in _meta and in the
 # description's last sentence.
@@ -66,6 +69,7 @@ CATEGORIES = {
     "connect": "control", "disconnect": "control",
     "get_proxy_rules": "read", "add_proxy_rules": "settings", "remove_proxy_rules": "settings",
     "move_proxy_rule": "settings", "set_proxy_default_action": "settings",
+    "check_route": "read",
 }
 UNSIGNED = "isn't signed with a Developer ID"
 TURNED_ON = "is turned on"
@@ -281,7 +285,7 @@ def schema_ok(value, schema, path="$"):
 def check_tools_list(resp, modern):
     r = resp.get("result") or {}
     tools = r.get("tools") or []
-    ok([t.get("name") for t in tools] == TOOLS, "tools/list names the seventeen tools in order")
+    ok([t.get("name") for t in tools] == TOOLS, "tools/list names the eighteen tools in order")
     for t in tools:
         n = t.get("name")
         for key in ("inputSchema", "outputSchema"):
@@ -1027,7 +1031,7 @@ class E2E:
         hp = self.spawn("launcher-p")
         names = list(self.tools)
         ok(names == list(CATEGORIES) or sorted(names) == sorted(CATEGORIES),
-           "tools/list for a Read only client still names all seventeen tools (unfiltered)")
+           "tools/list for a Read only client still names all eighteen tools (unfiltered)")
         ok(all((self.tools[n].get("_meta") or {}).get(META_CATEGORY) == CATEGORIES[n] for n in names),
            "and each tool carries its _meta category")
         r, _ = self.gated(hp, "get_status")
@@ -1147,6 +1151,14 @@ class E2E:
            "get_routing while disconnected: live_update not_connected")
         ok(g.get("server_routes") == {"available": False}, "no session: server_routes {available: false}")
         ok(g.get("session_routes") == {"available": False}, "no session: session_routes {available: false}")
+        c = self.sc(self.call(h, "check_route", {"host": "wiki.corp.example"}))
+        ok(c.get("connected") is False and c.get("path") == "vpn" and c.get("name_entry") == "corp.example"
+           and [a.get("decided_by") for a in c.get("addresses") or []] == ["list"]
+           and "would go through the VPN" in c.get("message", ""),
+           "check_route while disconnected: what the settings would do: %r" % c.get("message"))
+        c = self.sc(self.call(h, "check_route", {"host": "nowhere.invalid"}))
+        ok(c.get("addresses") == [] and "resolve_error" in c and c.get("path") == "direct",
+           "check_route: a name that doesn't resolve still answers from its entry: %r" % c.get("message"))
         size0 = self.log_size()
         a = self.sc(self.call(h, "add_routing_entries", {"entries": [" github.com "]}))
         ok(a.get("changed") is True and a.get("mode") == "include" and a.get("added") == ["github.com"]
@@ -1219,6 +1231,19 @@ class E2E:
            "adopted and session start; last_answer null for a non-domain route")
         ss = self.sc(self.call(h, "get_routing", {})).get("session_routes") or {}
         ok(ss == {"available": True, "count": 3}, "session_routes: only the count by default")
+        c = self.sc(self.call(h, "check_route", {"host": "wiki.corp.example"}))
+        ad = (c.get("addresses") or [{}])[0]
+        ok(c.get("connected") is True and ad.get("route") == "52.20.0.1/32" and ad.get("path") == "vpn"
+           and ad.get("decided_by") == "list", "check_route connected: the domain's /32 on the utun: %r" % ad)
+        c = self.sc(self.call(h, "check_route", {"host": "10.1.2.3"}))
+        ad = (c.get("addresses") or [{}])[0]
+        ok(ad.get("decided_by") == "server" and ad.get("path") == "vpn" and ad.get("expected_path") == "direct",
+           "check_route connected: a server route through the VPN, unlike the settings: %r" % ad)
+        c = self.sc(self.call(h, "check_route", {"host": "example.org"}))
+        ok((c.get("addresses") or [{}])[0].get("decided_by") == "default" and c.get("path") == "direct",
+           "check_route connected: an unlisted host goes direct by default")
+        c = self.sc(self.call(h, "check_route", {"host": "wiki.corp.example", "profile": "Home"}))
+        ok(c.get("connected") is False, "check_route for another profile than the session's: settings only")
         ss = self.sc(self.call(h, "get_routing", {"profile": "Home", "include_session_routes": True})).get("session_routes")
         ok(ss == {"available": False}, "another profile than the session's: session_routes unavailable")
         rm = self.sc(self.call(h, "remove_routing_entries", {"entries": ["github.com"]}))

@@ -915,10 +915,34 @@ final class SchedProbe {
             self.evals.append((self.clock.now, force))
             if self.hold { self.held.append(done) } else { done(self.retry) }
         })
-    func poll(ready: Bool, disconnected: Bool = false, ownerLost: Bool = false) {
-        s.refreshed(ready: ready, disconnected: disconnected, ownerLost: ownerLost)
+    func poll(ready: Bool, disconnected: Bool = false, ownerLost: Bool = false, session: Int32? = nil) {
+        s.refreshed(ready: ready, disconnected: disconnected, ownerLost: ownerLost, session: session)
     }
     func near(_ a: TimeInterval, _ b: TimeInterval) -> Bool { abs(a - b) < 1e-6 }
+}
+do {
+    // Connected before the wrapper wrote the session file: the evaluation then found no
+    // session, so the file appearing evaluates again, once.
+    let p = SchedProbe()
+    p.poll(ready: true)
+    p.clock.advance(1.5)
+    eq(p.evals.count, 1, "scheduler: connected, no session file yet -> the usual evaluation")
+    p.poll(ready: true)
+    p.clock.advance(3)
+    eq(p.evals.count, 1, "scheduler: still no session file -> nothing more")
+    p.poll(ready: true, session: 4242)
+    p.clock.advance(1.5)
+    eq(p.evals.count, 2, "scheduler: the session file appears -> evaluated again")
+    p.poll(ready: true, session: 4242)
+    p.clock.advance(5)
+    eq(p.evals.count, 2, "scheduler: the same session on later polls -> nothing more")
+    p.poll(ready: false, disconnected: true)
+    p.poll(ready: true, session: 4242)
+    p.clock.advance(1.5)
+    eq(p.evals.count, 3, "scheduler: a reconnect counts again (one evaluation, not two)")
+    p.poll(ready: true, session: 5151)
+    p.clock.advance(1.5)
+    eq(p.evals.count, 4, "scheduler: a new tunnel's session file -> evaluated")
 }
 do {
     // A completed connect: ready false -> true, evaluated once 1 s later.

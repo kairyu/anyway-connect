@@ -234,6 +234,9 @@ final class VPNRunner {
         var host: String = ""
         var currentAuthgroup: String = ""
         var advertisedGroups: [String] = []
+        /// Refused before sign-in because the root-owned files predate this build's
+        /// split-tunnel support: an update in Settings ▸ General fixes it.
+        var needsPrivilegedUpdate = false
     }
 
     func connect(profile: Profile, endpointKey key: String, force: Bool,
@@ -263,7 +266,7 @@ final class VPNRunner {
                     completion(ConnectResult(
                         ok: false,
                         message: "Include mode needs updated privileged files — click Update in Settings ▸ General",
-                        endpointKey: ep.key, host: ep.host))
+                        endpointKey: ep.key, host: ep.host, needsPrivilegedUpdate: true))
                 }
                 return
             }

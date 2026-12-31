@@ -433,12 +433,13 @@ enum MCPOp: String, CaseIterable {
     case removeProxyRules = "remove_proxy_rules"
     case moveProxyRule = "move_proxy_rule"
     case setProxyDefaultAction = "set_proxy_default_action"
+    case checkRoute = "check_route"
 
     /// The permission category a client's access level is checked against. Exhaustive
     /// on purpose: a new tool does not compile until it has one.
     var category: MCPToolCategory {
         switch self {
-        case .getStatus, .listEndpoints, .getRouting, .getLogs, .getProxyRules:
+        case .getStatus, .listEndpoints, .getRouting, .getLogs, .getProxyRules, .checkRoute:
             return .read
         case .switchProfile, .addRoutingEntries, .removeRoutingEntries, .setRoutingMode,
              .setLocalVPNProxy, .refreshPublicIP, .addProxyRules, .removeProxyRules,
@@ -469,6 +470,7 @@ enum MCPOp: String, CaseIterable {
         case .removeProxyRules:     return "Remove Local VPN proxy rules"
         case .moveProxyRule:        return "Move a Local VPN proxy rule"
         case .setProxyDefaultAction: return "Set the Local VPN proxy's default action"
+        case .checkRoute:           return "Check where a host's traffic goes"
         }
     }
 }
@@ -531,6 +533,9 @@ enum MCPCall: Equatable {
     case moveProxyRule(profile: String?, pattern: String, to: Int)
     /// `action` is "proxy" or "direct".
     case setProxyDefaultAction(profile: String?, action: String)
+    /// `host` is a host name or an IPv4 address, as MCPArgs.hostProblem accepts it:
+    /// lowercased, without a trailing dot.
+    case checkRoute(profile: String?, host: String)
 
     var op: MCPOp {
         switch self {
@@ -551,6 +556,7 @@ enum MCPCall: Equatable {
         case .removeProxyRules: return .removeProxyRules
         case .moveProxyRule:   return .moveProxyRule
         case .setProxyDefaultAction: return .setProxyDefaultAction
+        case .checkRoute:      return .checkRoute
         }
     }
 
@@ -598,6 +604,10 @@ enum MCPCall: Equatable {
             return a
         case .setProxyDefaultAction(let p, let action):
             var a: [String: Any] = ["action": action]
+            if let p { a["profile"] = p }
+            return a
+        case .checkRoute(let p, let host):
+            var a: [String: Any] = ["host": host]
             if let p { a["profile"] = p }
             return a
         default:               return [:]
@@ -659,6 +669,7 @@ enum MCPArgs {
         case .removeProxyRules: allowed = ["profile", "patterns"]
         case .moveProxyRule: allowed = ["profile", "pattern", "to"]
         case .setProxyDefaultAction: allowed = ["profile", "action"]
+        case .checkRoute: allowed = ["profile", "host"]
         default:       allowed = []
         }
         if let extra = args.keys.sorted().first(where: { !allowed.contains($0) }) {
@@ -710,6 +721,10 @@ enum MCPArgs {
                     message: "lines must be between \(linesRange.lowerBound) and \(linesRange.upperBound)"))
             }
             return .success(.getLogs(lines: n, source: source, session: session))
+        case .checkRoute:
+            return optionalSelector("profile", args).flatMap { p in
+                host(args).map { .checkRoute(profile: p, host: $0) }
+            }
         case .getRouting:
             return optionalSelector("profile", args).flatMap { p in
                 flag("include_server_routes", args, default: false).flatMap { full in
@@ -884,6 +899,34 @@ enum MCPArgs {
     }
 
     /// A required selector string, under the same rules for `endpoint` and `profile`.
+    static let hostMaxCharacters = 253
+    /// check_route's host: one host name or IPv4 address, not a pattern or a network.
+    /// Returned lowercased, without a trailing dot.
+    private static func host(_ args: [String: Any]) -> Result<String, MCPArgError> {
+        guard let raw = args["host"] else { return .failure(MCPArgError(field: "host", message: "host is required")) }
+        guard let s = raw as? String else { return .failure(MCPArgError(field: "host", message: "host must be a string")) }
+        if let reason = hostProblem(s) { return .failure(MCPArgError(field: "host", message: reason)) }
+        return .success(normalisedHost(s))
+    }
+    static func normalisedHost(_ s: String) -> String {
+        var h = s.lowercased()
+        if h.hasSuffix(".") { h.removeLast() }
+        return h
+    }
+    static func hostProblem(_ s: String) -> String? {
+        let h = normalisedHost(s)
+        if h.isEmpty { return "host must not be empty" }
+        if h.count > hostMaxCharacters { return "host must be at most \(hostMaxCharacters) characters" }
+        if h.contains(":") { return "host must be a host name or an IPv4 address; IPv6 isn't supported" }
+        if h.contains("/") { return "host must be one address, not a network" }
+        if h.hasPrefix("*") || h.hasPrefix(".") { return "host must be one host name, not a pattern" }
+        let ok = h.unicodeScalars.allSatisfy { ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "." || $0 == "-" }
+        if !ok { return "host must be a host name (letters, digits, hyphens and dots) or an IPv4 address" }
+        if h.split(separator: ".", omittingEmptySubsequences: false).contains(where: { $0.isEmpty || $0.count > 63 }) {
+            return "host must be a host name (letters, digits, hyphens and dots) or an IPv4 address"
+        }
+        return nil
+    }
     private static func selector(_ field: String, _ args: [String: Any]) -> Result<String, MCPArgError> {
         guard let raw = args[field] else {
             return .failure(MCPArgError(field: field, message: "\(field) is required"))

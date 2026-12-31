@@ -61,7 +61,14 @@ final class MCPCore {
         + "and leaves the tunnel alone. get_routing reads a profile's split-tunnel settings; "
         + "add_routing_entries, remove_routing_entries, set_routing_mode and set_local_vpn_proxy "
         + "change them as Settings does, and report whether the connected VPN took the change "
-        + "(live_update). get_proxy_rules reads a profile's Local VPN proxy rules; add_proxy_rules, "
+        + "(live_update). Only the list of a profile's current mode routes anything. To send a "
+        + "host or network through the VPN: in include mode add it to the include list; in "
+        + "exclude mode it already goes through the VPN unless an exclude entry covers it, so "
+        + "remove that entry. To send it direct: in exclude mode add it to the exclude list; in "
+        + "include mode remove the include entry that covers it. An entry covers a domain and "
+        + "all its subdomains, with no exceptions inside it, so removing a broad entry changes "
+        + "every host under it; tell the user when it does. Call get_routing first for the "
+        + "mode and both lists. get_proxy_rules reads a profile's Local VPN proxy rules; add_proxy_rules, "
         + "remove_proxy_rules, move_proxy_rule and set_proxy_default_action change them, new "
         + "connections through the proxy follow the change at once, and these never touch the tunnel. AnywayConnect gives each app a permission level (Read only, Read "
         + "and change settings, Full control, or Custom per tool); each tool's category is in its "
@@ -567,8 +574,9 @@ final class MCPCore {
                 + "address, an IPv4 network such as 10.0.0.0/8, or a domain (corp.example, "
                 + "*.corp.example and .corp.example all mean the domain and its subdomains). One "
                 + "invalid entry refuses the whole call. Entries already listed are reported, not "
-                + "added twice. While connected on that profile the change is applied live; "
-                + "live_update says whether it was.",
+                + "added twice. Only the list of the profile's current mode routes anything: "
+                + "list_active is false when this call changed the other one. While connected on "
+                + "that profile the change is applied live; live_update says whether it was.",
              input: object([
                 "profile": profileArg,
                 "mode": modeArg,
@@ -581,16 +589,19 @@ final class MCPCore {
                 "added": ["type": "array", "items": ["type": "string"]],
                 "already_listed": ["type": "array", "items": ["type": "string"]],
                 "list": ["type": "array", "items": ["type": "string"]],
+                "list_active": ["type": "boolean",
+                                "description": "Whether this list is the one the profile's current mode uses"],
                 "live_update": liveUpdateSchema,
                 "message": ["type": "string"],
-            ], required: ["changed", "profile", "mode", "added", "already_listed", "list", "live_update", "message"]),
+            ], required: ["changed", "profile", "mode", "added", "already_listed", "list", "list_active", "live_update", "message"]),
              annotations: annotations(readOnly: false, destructive: false, idempotent: true, openWorld: false)),
         tool(.removeRoutingEntries,
              description: "Remove entries from a profile's exclude or include list (default: the "
                 + "list of its current mode). An entry matches its exact text, or the same address, "
                 + "network or domain written another way (GitHub.com, *.github.com). Entries not "
-                + "listed are reported in not_found. While connected on that profile the change is "
-                + "applied live; live_update says whether it was.",
+                + "listed are reported in not_found. Only the list of the profile's current mode "
+                + "routes anything: list_active is false when this call changed the other one. While "
+                + "connected on that profile the change is applied live; live_update says whether it was.",
              input: object([
                 "profile": profileArg,
                 "mode": modeArg,
@@ -603,9 +614,11 @@ final class MCPCore {
                 "removed": ["type": "array", "items": ["type": "string"]],
                 "not_found": ["type": "array", "items": ["type": "string"]],
                 "list": ["type": "array", "items": ["type": "string"]],
+                "list_active": ["type": "boolean",
+                                "description": "Whether this list is the one the profile's current mode uses"],
                 "live_update": liveUpdateSchema,
                 "message": ["type": "string"],
-            ], required: ["changed", "profile", "mode", "removed", "not_found", "list", "live_update", "message"]),
+            ], required: ["changed", "profile", "mode", "removed", "not_found", "list", "list_active", "live_update", "message"]),
              annotations: annotations(readOnly: false, destructive: true, idempotent: true, openWorld: false)),
         tool(.setRoutingMode,
              description: "Switch a profile between exclude mode (everything through the VPN except "

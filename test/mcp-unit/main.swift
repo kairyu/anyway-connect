@@ -674,6 +674,13 @@ exBase.mode = .exclude
 eq(MCPRoutingTools.inactiveListHint(edit(.add(entries: ["a.example"], mode: .include), exBase)!, profile: "‘Work’"),
    "‘Work’ uses Exclude mode, so its Include list has no effect until the profile is switched to Include mode (set_routing_mode).",
    "an Exclude-mode profile's Include list: the hint names both modes")
+func listActive(_ e: MCPRoutingEdit, _ b: MCPRoutingSettings = base) -> Bool? {
+    edit(e, b).flatMap { MCPRoutingTools.writeResult(e, $0, before: b, id: "p1", name: "Work", active: true)["list_active"] as? Bool }
+}
+eq(listActive(.add(entries: ["a.example"], mode: nil)), true, "list_active: the default list is the active one")
+eq(listActive(.add(entries: ["10.2.0.0/16"], mode: .exclude)), false, "list_active: false for the other mode's list")
+eq(listActive(.remove(entries: ["192.168.1.0/24"], mode: .exclude)), false, "list_active: a remove from the other list too")
+eq(listActive(.remove(entries: ["a.example"], mode: .exclude), exBase), true, "list_active: an Exclude-mode profile's Exclude list")
 let modeR = edit(.setMode(.exclude))!
 let modeObj = MCPRoutingTools.writeResult(.setMode(.exclude), modeR, before: base, id: "p1", name: "Work", active: true)
 eq([modeObj["mode"] as? String, modeObj["previous_mode"] as? String], ["exclude", "include"], "set_routing_mode: mode and previous_mode")
@@ -724,6 +731,15 @@ eq((inputProps("set_proxy_default_action")["action"] as? [String: Any])?["enum"]
    "set_proxy_default_action: action enum")
 check(MCPCore.instructions.contains("get_proxy_rules") && MCPCore.instructions.contains("set_proxy_default_action")
       && MCPCore.instructions.contains("never touch the tunnel"), "the instructions mention the proxy rule tools")
+// Intent to action, per mode: "through the VPN" is an add in include mode and a remove in
+// exclude mode; "direct" the other way round. A client told only the definitions tends to
+// add to whichever list is current, which does the opposite in exclude mode.
+let ins = MCPCore.instructions
+check(ins.contains("Only the list of a profile's current mode routes anything"), "the instructions: only the current mode's list routes")
+check(ins.contains("in include mode add it to the include list") && ins.contains("unless an exclude entry covers it, so remove that entry")
+      && ins.contains("in exclude mode add it to the exclude list") && ins.contains("include mode remove the include entry that covers it"),
+      "the instructions: what to do for VPN and for direct, in each mode")
+check(ins.contains("Call get_routing first"), "the instructions: read the mode first")
 for name in proxyRuleTools {
     check(((toolsByName[name]?["description"] as? String) ?? "").contains("Local VPN proxy"), "\(name): description names the Local VPN proxy")
 }

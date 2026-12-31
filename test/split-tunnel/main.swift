@@ -583,6 +583,7 @@ gateway 13.215.245.246
 dns 172.17.192.154
 dns invalid
 domain amazon.com
+domain amazon.com
 inc4 10.0.0.0/8 overridden-by-list
 exc4 52.84.0.0/15 dropped-include-mode
 exc4 invalid dropped-include-mode
@@ -599,7 +600,7 @@ check(pr != nil, "server-routes file parses")
 eq(pr?.session, ServerRoutesReport.Session(vpnpid: 4242, tundev: "utun11", mode: .include, epoch: 1700000000), "session line")
 eq(pr?.gateway, "13.215.245.246", "gateway")
 eq(pr?.dns, ["172.17.192.154", "invalid"], "dns lines, 'invalid' kept")
-eq(pr?.domains, ["amazon.com"], "domain lines")
+eq(pr?.domains, ["amazon.com"], "domain lines, a domain pushed twice listed once")
 eq(pr?.entries.count, 5, "five good entry lines")
 eq(pr?.entries.first, ServerRoutesReport.Entry(kind: .inc4, range: "10.0.0.0/8", status: .overriddenByList), "first entry")
 eq(pr?.entries[2].isValid, false, "'invalid' range kept as an invalid row")

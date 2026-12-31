@@ -23,7 +23,7 @@
 # sudoers rule — so uninstalling has to unregister and delete them explicitly.
 #
 # And because that uninstall deletes root-owned files that a LIVE tunnel depends on, it
-# is guarded. See the uninstall_preflight stanza below for what goes wrong without it.
+# is guarded: see the early_script directive and scripts/cask-uninstall-guard.sh.
 set -eu
 
 VERSION="${1:?usage: make-cask.sh <version> <sha256> [url]}"
@@ -38,6 +38,17 @@ else
     URL='https://github.com/kairyu/anyway-connect/releases/download/v#{version}/AnywayConnect-v#{version}.zip'
 fi
 
+GUARD_FILE="$(cd "$(dirname "$0")" && pwd)/cask-uninstall-guard.sh"
+[ -r "$GUARD_FILE" ] || { echo "make-cask.sh: missing $GUARD_FILE" >&2; exit 1; }
+# The guard goes in as a Ruby heredoc, indented to sit inside the stanza (<<~ strips the
+# indent again), its comment lines dropped. \`brew style\` rejects quoting the delimiter,
+# so Ruby would act on \`#{\`, \`#\$\`, \`#@\` and backslashes in it: refuse a guard with either, and one
+# with a line that would end the heredoc early.
+if grep -q '^ *GUARD *$' "$GUARD_FILE"; then echo "make-cask.sh: guard contains a GUARD line" >&2; exit 1; fi
+if grep -v '^ *#' "$GUARD_FILE" | grep -q -e '#[{$@]' -e '\\'; then
+    echo "make-cask.sh: guard code contains #{, #$, #@ or a backslash, which the cask's heredoc would interpret" >&2; exit 1
+fi
+render() {
 cat <<CASK
 cask "anyway-connect" do
   version "${VERSION}"
@@ -85,89 +96,38 @@ cask "anyway-connect" do
   # Refuse to touch an installation whose tunnel is up.
   #
   # The uninstall stanza below unregisters the privileged daemon and then deletes
-  # /usr/local/libexec/anyway-connect — which is where route-wrapper.sh and vpnc-script
-  # live, the --script openconnect was handed when the tunnel was built. openconnect
-  # runs that script at disconnect to put the routing table and the resolvers back.
-  # Delete it from under a live tunnel and nothing is left to undo what the tunnel did:
-  # the routes and the scoped resolvers outlive the interface they point at, and the
-  # machine loses the network in a way that waiting does not fix. That is the same wedge
-  # the reconnect work chased for two weeks, reached deliberately by a package manager.
+  # /usr/local/libexec/anyway-connect, which is where route-wrapper.sh and vpnc-script
+  # live: the --script openconnect was handed when the tunnel was built, and what it runs
+  # at disconnect to put the routing table and the resolvers back. Deleted from under a
+  # live tunnel, nothing is left to undo what the tunnel did, and the machine loses the
+  # network in a way that waiting does not fix. \`brew upgrade\` runs that uninstall too.
   #
-  # \`brew upgrade\` runs that uninstall, so a routine version bump was enough to cause
-  # it, and nothing warned. So: fail closed, name the pids, say what to do.
+  # So the first directive, \`early_script\`, runs scripts/cask-uninstall-guard.sh,
+  # inlined here and fed to \`/bin/sh -s\` on stdin; brew runs early_script before every
+  # other directive, upgrades included, and a non-zero exit stops the uninstall with the
+  # script's message. It replaced an \`uninstall_preflight\` Ruby block, which Homebrew 7
+  # deprecates and warns about on every command that loads the cask; the suggested
+  # \`uninstall_preflight_steps\` cannot inspect anything or refuse.
   #
-  # Only the uninstall side is guarded. A plain install deletes nothing — it replaces
-  # the bundle, which an orphaned tunnel survives, and route-wrapper.sh stays where
-  # openconnect expects it. The deletes are the whole hazard.
-  #
-  # \`brew style\` reports this as a convention offence: Homebrew is steering casks from
-  # the flight blocks towards \`uninstall_preflight_steps\`, a declarative DSL of mkdir_p,
-  # touch, move, symlink and set_ownership. That DSL has no way to inspect anything and
-  # no way to abort, so it cannot express a refusal — and a refusal is the entire point.
-  # The legacy block still runs, and the offence is a convention, not an error. If a
-  # future Homebrew removes the block outright, the place this moves to is
-  # \`uninstall early_script:\`, which runs ahead of every other uninstall directive.
-  #
-  # The escape hatch is advertised rather than hidden, because a pid file that outlives
-  # its process must not be able to wedge an uninstall permanently.
-  #
-  # A kill(0) that fails with EPERM means the process EXISTS and this user merely may
-  # not signal it — openconnect runs as root. Reading that as "gone" is the single
-  # mistake this guard is here to avoid.
-  uninstall_preflight do
-    pid_file = "/var/run/anyway-connect.pid"
-    alive = lambda do |pid|
-      next false unless pid.is_a?(Integer)
-      next false if pid <= 1
-
-      begin
-        Process.kill(0, pid)
-        true
-      rescue Errno::EPERM
-        true
-      rescue Errno::ESRCH
-        false
-      end
-    end
-    pids = []
-    pids << File.read(pid_file).strip.to_i if File.readable?(pid_file)
-    # The pid file alone is not evidence enough: a tunnel whose file was removed while
-    # the process lived is a tunnel the pid file alone would miss. pgrep
-    # needs the -- , because the pattern it is given starts with a dash.
-    scan = system_command "/usr/bin/pgrep",
-                          args:         ["-f", "--", "--pid-file=" + pid_file],
-                          must_succeed: false,
-                          print_stdout: false
-    pids.concat(scan.stdout.split.map(&:to_i))
-    live = pids.uniq.select { |pid| alive.call(pid) }
-
-    if live.any? && ENV["ANYWAY_CONNECT_ALLOW_LIVE_TEARDOWN"].nil?
-      # \`::Cask::CaskError\`, fully qualified. A cask's blocks run inside \`module Cask\`,
-      # where a bare \`Cask\` is the class Cask::Cask, so \`Cask::CaskError\` looks up
-      # Cask::Cask::CaskError and raises NameError. 1.0.5 shipped that: the guard
-      # refused correctly, but brew showed "uninitialized constant" instead of this.
-      raise ::Cask::CaskError, <<~EOM
-        AnywayConnect's tunnel is still up (openconnect pid #{live.join(", ")}).
-
-        Uninstalling or upgrading now would unregister the privileged daemon and then
-        delete /usr/local/libexec/anyway-connect, where openconnect's disconnect script
-        lives. The tunnel's routes and DNS would have nothing left to restore them, and
-        this machine would lose the network until they were cleaned up by hand.
-
-        Disconnect from the AnywayConnect menu, quit the app, then run this again.
-        To proceed regardless — sensible only if those pids are not really a tunnel —
-        set ANYWAY_CONNECT_ALLOW_LIVE_TEARDOWN=1.
-      EOM
-    end
-  end
-
+  # Only the uninstall side is guarded. A plain install deletes nothing: it replaces the
+  # bundle, which an orphaned tunnel survives.
   # Order and alphabetisation are what \`brew style\` enforces: launchctl before quit,
   # deletions last and sorted. The daemon is unregistered before the app is asked to
   # quit, and the root-owned paths are removed with it — dragging the app to the Trash
   # would leave a registered root daemon and a sudoers rule behind.
-  uninstall launchctl: "me.kairyu.anywayconnect.privhelper",
-            quit:      "me.kairyu.anywayconnect",
-            delete:    [
+  uninstall early_script: {
+              executable:   "/bin/sh",
+              args:         ["-s"],
+              input:        <<~GUARD,
+@@GUARD@@
+              GUARD
+              # brew's error repeats the script's stderr, so printing it as it runs too
+              # would show the refusal twice.
+              print_stderr: false,
+            },
+            launchctl:    "me.kairyu.anywayconnect.privhelper",
+            quit:         "me.kairyu.anywayconnect",
+            delete:       [
               "/etc/sudoers.d/anyway-connect",
               "/usr/local/libexec/anyway-connect",
               "/usr/local/sbin/anyway-root-helper.sh",
@@ -191,3 +151,12 @@ cask "anyway-connect" do
   EOS
 end
 CASK
+}
+render | awk -v f="$GUARD_FILE" '
+    $0 == "@@GUARD@@" {
+        # Its code only: the comments stay in the source file. The guard has no
+        # heredoc lines starting with #, so dropping every # line is safe.
+        while ((getline l < f) > 0) if (l !~ /^ *#/ && l != "") print "                " l
+        next
+    }
+    { print }'

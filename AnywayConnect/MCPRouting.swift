@@ -593,12 +593,14 @@ enum MCPRoutingTools {
             o["added"] = r.added
             o["already_listed"] = r.alreadyListed
             o["list"] = s.list(m)
+            o["list_active"] = m == s.mode
         case .remove:
             let m = r.listMode ?? s.mode
             o["mode"] = m.rawValue
             o["removed"] = r.removed
             o["not_found"] = r.notFound
             o["list"] = s.list(m)
+            o["list_active"] = m == s.mode
         case .setMode:
             o["mode"] = s.mode.rawValue
             o["previous_mode"] = before.mode.rawValue

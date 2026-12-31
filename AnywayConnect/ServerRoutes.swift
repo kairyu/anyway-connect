@@ -150,7 +150,9 @@ enum ServerRoutes {
             case ("dns", 2) where isIPv4(f[1]) || f[1] == "invalid":
                 r.dns.append(f[1])
             case ("domain", 2) where isDomainText(f[1]) || f[1] == "invalid":
-                r.domains.append(f[1])
+                // Servers can push the same search domain twice; the file keeps what
+                // was pushed, the report lists each once.
+                if f[1] == "invalid" || !r.domains.contains(f[1]) { r.domains.append(f[1]) }
             case (let k, 3):
                 guard r.entries.count < maxEntries, let kind = ServerRoutesReport.Kind(rawValue: k),
                       let st = ServerRoutesReport.Status(rawValue: f[2]),

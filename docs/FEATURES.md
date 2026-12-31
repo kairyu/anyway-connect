@@ -1345,8 +1345,8 @@ the app that started the helper, that includes the tool; see
 | `refresh_public_ip` | none | yes | no | yes | yes | `public_ip`, and `public_ips` with split routing, as the menu's Refresh status looks them up |
 | `get_logs` | `lines`: 1–500, default 50; `source`: `connection` (default), `helper` (`helper_previous`, deprecated: helper's session 1); `session`: `current` (default), `1`, `2` or a start time in ISO 8601 | yes | no | yes | no | `lines` (oldest first), `returned`, `redactions`, `truncated`, `source`, `session`, `session_start`, `sessions` |
 | `get_routing` | `profile` (optional, id or exact name, 1–200 characters; default the active profile), `include_server_routes` (boolean, default false), `include_session_routes` (boolean, default false) | yes | no | yes | no | `profile` {id, name, active}, `mode`, `exclude`, `include`, `local_network`, `local_proxy` {enabled, port}, `max_entries_per_list` (512), `live_update`, `server_routes`, `session_routes` |
-| `add_routing_entries` | `entries`: 1–20 strings of 1–255 characters (300 bytes); `mode` (optional, exclude or include; default the profile's mode); `profile` (optional) | no | no | yes | no | `changed`, `profile`, `mode`, `added`, `already_listed`, `list`, `live_update`, `message` |
-| `remove_routing_entries` | as `add_routing_entries` | no | yes | yes | no | `changed`, `profile`, `mode`, `removed`, `not_found`, `list`, `live_update`, `message` |
+| `add_routing_entries` | `entries`: 1–20 strings of 1–255 characters (300 bytes); `mode` (optional, exclude or include; default the profile's mode); `profile` (optional) | no | no | yes | no | `changed`, `profile`, `mode`, `added`, `already_listed`, `list`, `list_active`, `live_update`, `message` |
+| `remove_routing_entries` | as `add_routing_entries` | no | yes | yes | no | `changed`, `profile`, `mode`, `removed`, `not_found`, `list`, `list_active`, `live_update`, `message` |
 | `set_routing_mode` | `mode`: exclude or include; `profile` (optional) | no | yes | yes | no | `changed`, `profile`, `mode`, `previous_mode`, `live_update`, `message` |
 | `set_local_vpn_proxy` | `enabled`: boolean; `profile` (optional) | no | no | yes | no | `changed`, `profile`, `local_proxy` {enabled, port}, `live_update`, `message` |
 | `get_proxy_rules` | `profile` (optional) | yes | no | yes | no | `profile` {id, name, active}, `local_proxy` {enabled, port}, `rules` (each {pattern, action, valid, problem?}), `default_action` (proxy or direct), `max_rules` (512) |
@@ -1442,8 +1442,15 @@ here; profiles, endpoints and the other settings are not reachable at all.
 - **The other mode's list.** An explicit `mode` may name the list of the mode the
   profile isn't using. That list is saved, but it routes nothing until the mode is
   switched, so the message adds "‘Work’ uses Include mode, so its Exclude list has no
-  effect until the profile is switched to Exclude mode (set_routing_mode)." and the
-  live update that follows reports `up_to_date`.
+  effect until the profile is switched to Exclude mode (set_routing_mode).",
+  `list_active` is false, and the live update that follows reports `up_to_date`.
+- **Which list to change.** The server's instructions spell out the action for each
+  intent, since a client given only the definitions tends to add to the current list:
+  to send a host through the VPN, add it to the include list in Include mode, or in
+  Exclude mode remove the exclude entry that covers it; to send it direct, add it to
+  the exclude list in Exclude mode, or in Include mode remove the include entry that
+  covers it. An entry covers a domain and all its subdomains, so the instructions ask
+  the client to tell the user when removing a broad entry changes other hosts.
 - **The same save path.** A write that changes something saves through `ConfigStore`
   exactly as the Routing tab does, then calls the same `refresh()`. The config change
   restarts the same 1 s live-update debounce (see
@@ -2438,14 +2445,14 @@ source, casks install prebuilt macOS applications.
 that same script — so the cask attached to a release and the one pushed to the tap
 are produced identically.
 
-`brew style` reports exactly one offence, and it is deliberate: `Cask/InstallSteps`
-wants `uninstall_preflight_steps` in place of the `uninstall_preflight` block. That
-replacement is a declarative DSL — `mkdir_p`, `touch`, `move`, `symlink`,
-`set_ownership` — with no way to inspect the system and no way to abort, so it cannot
-express the refusal described below, which is the only reason the block exists. The
-offence is a convention rather than an error and the legacy block still runs. If a
-future Homebrew removes it, the guard moves to `uninstall early_script:`, which runs
-ahead of every other uninstall directive.
+`brew style` reports no offences. Up to 1.1.0 the uninstall guard was an
+`uninstall_preflight` Ruby block; Homebrew 7 deprecates the flight blocks and warns
+about them on every command that loads the cask, and the suggested
+`uninstall_preflight_steps` (`mkdir_p`, `touch`, `move`, `symlink`, `set_ownership`)
+can neither inspect the system nor abort. Since 1.1.1 the guard is
+`scripts/cask-uninstall-guard.sh`, inlined as the uninstall stanza's `early_script:`
+directive, which runs before every other uninstall directive. Upgrading *from* 1.1.0
+still runs 1.1.0's block once, since brew uninstalls with the installed cask.
 
 Two stanzas are doing real work rather than filling in a template.
 
@@ -2501,18 +2508,22 @@ scoped resolvers outlive the interface they point at, and the machine loses the 
 in a way that waiting does not fix. The daemon is unregistered by the `launchctl:`
 directive in the same stanza, one step earlier.
 
-So `uninstall_preflight` refuses. It reads `/var/run/anyway-connect.pid` and also runs
+So the `early_script` refuses: brew feeds the guard to `/bin/sh -s`, and its non-zero
+exit stops `brew uninstall`, and the uninstall half of `brew upgrade` and
+`brew reinstall`, before anything is unregistered or deleted. It reads
+`/var/run/anyway-connect.pid` and also runs
 `pgrep -f -- --pid-file=/var/run/anyway-connect.pid`, because a live openconnect whose
-pid file was already removed is a tunnel the pid file alone would miss. A
-pid is treated as alive when `kill(0)` succeeds **and** when it fails with `EPERM` —
-openconnect runs as root, and reading a permission failure as "the tunnel is gone" is
-the single mistake that would make the guard worse than useless. `ESRCH` is the only
-answer that means dead. Pids of 1 or less are ignored, since `kill(0, 0)` signals the
-whole process group.
+pid file was already removed is a tunnel the pid file alone would miss. A pid is alive
+when `ps -p` finds it, whoever owns it: openconnect runs as root, so a `kill -0` from
+the user would fail for a live tunnel, and reading that as "the tunnel is gone" is the
+single mistake that would make the guard worse than useless. Pids of 1 or less are
+ignored.
 
 The refusal names the live pids, says to disconnect and quit first, and advertises
-`ANYWAY_CONNECT_ALLOW_LIVE_TEARDOWN=1`. The escape hatch is advertised rather than
-hidden because a pid file that outlives its process must not be able to wedge an
+`HOMEBREW_ANYWAY_CONNECT_ALLOW_LIVE_TEARDOWN=1`. The name has to start with
+`HOMEBREW_`: brew clears every other variable from the environment before it runs cask
+code, so 1.1.0's `ANYWAY_CONNECT_ALLOW_LIVE_TEARDOWN` never reached the guard. The
+escape hatch is advertised rather than hidden because a pid file that outlives its process must not be able to wedge an
 uninstall permanently.
 
 Only the uninstall side is guarded. A plain install deletes nothing — it replaces the
@@ -2613,10 +2624,13 @@ never touches the live config.
 sh test/test-cask-guard.sh
 ```
 
-Renders the cask with `scripts/make-cask.sh`, checks it with `ruby -c`, and drives
-its uninstall guard against fake pid files and a fake `pgrep` through
-`test/cask-guard-harness.rb`, and that it declares `auto_updates true`. It touches
-nothing live.
+Renders the cask with `scripts/make-cask.sh`, checks it with `ruby -c`, that it has no
+flight block, that the guard is the first uninstall directive with a `HOMEBREW_` escape
+hatch, and that it declares `auto_updates true`. It then evaluates the stanza's heredoc
+as Ruby does, checks it is exactly the guard's code, and runs it through `/bin/sh -s`
+against real processes: stale, garbled and live pid files, a stand-in openconnect found
+only by the scan, a root-owned pid, and the escape hatch. Scratch pid files keep a real
+tunnel on the machine out of it. It touches nothing live.
 
 ```
 sh test/test-sparkle-release.sh

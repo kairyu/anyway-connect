@@ -24,6 +24,7 @@ ROOT="$(cd "$DIR/.." && pwd)"
 WORK="${TMPDIR:-/tmp}/anyway-cask-guard-test"
 CASK="$WORK/anyway-connect.rb"
 GUARD="$WORK/guard.sh"
+TEARDOWN="$WORK/teardown.sh"
 rm -rf "$WORK"
 mkdir -p "$WORK" || exit 1
 pass=0; fail=0
@@ -51,6 +52,19 @@ if grep -q '^  uninstall early_script: {$' "$CASK"
 then ok
 else bad "the guard is not the uninstall stanza's first directive (early_script)"
 fi
+# An upgrade must keep the daemon and the support files, so brew's own launchctl: and
+# delete: directives (which also run on upgrade) must be gone; the teardown script,
+# which tells an upgrade from an uninstall, does that work, with sudo.
+if grep -qE '^ +(launchctl|delete): ' "$CASK"
+then bad "the uninstall stanza still has launchctl: or delete:, which also run on upgrade"
+else ok
+fi
+# Not sudo: true, which brew applies before the script runs, so an upgrade would ask for
+# a password to remove nothing; the script asks sudo itself on uninstall.
+if grep -q '^            script:       {$' "$CASK" && ! grep -qE '^ +sudo: +true' "$CASK"
+then ok
+else bad "the uninstall stanza needs a teardown script that isn't run with sudo: true"
+fi
 if grep -q 'ANYWAY_CONNECT_ALLOW_LIVE_TEARDOWN' "$CASK" \
    && ! grep -E 'ANYWAY_CONNECT_ALLOW_LIVE_TEARDOWN' "$CASK" | grep -qv 'HOMEBREW_ANYWAY_CONNECT_ALLOW_LIVE_TEARDOWN'
 then ok
@@ -71,6 +85,20 @@ if ruby -e '
 then ok
 else bad "could not extract the guard from the cask: $(cat "$WORK/err")"
 fi
+if ruby -e '
+    src = File.read(ARGV[0])
+    body = src[/input:\s*<<~TEARDOWN,\n(.*?\n)\s*TEARDOWN\n/m, 1] or abort "no teardown heredoc"
+    File.write(ARGV[1], eval("<<~TEARDOWN\n" + body + "TEARDOWN\n"))
+  ' "$CASK" "$TEARDOWN" 2>"$WORK/err"
+then ok
+else bad "could not extract the teardown from the cask: $(cat "$WORK/err")"
+fi
+grep -v '^ *#' "$ROOT/scripts/cask-uninstall-teardown.sh" | grep -v '^$' > "$WORK/want-teardown.sh"
+if cmp -s "$WORK/want-teardown.sh" "$TEARDOWN"
+then ok
+else bad "the cask's teardown differs from scripts/cask-uninstall-teardown.sh"
+fi
+if sh -n "$TEARDOWN" 2>"$WORK/err"; then ok; else bad "the inlined teardown is not valid sh: $(cat "$WORK/err")"; fi
 grep -v '^ *#' "$ROOT/scripts/cask-uninstall-guard.sh" | grep -v '^$' > "$WORK/want.sh"
 if cmp -s "$WORK/want.sh" "$GUARD"
 then ok
@@ -135,6 +163,31 @@ if [ -n "$rootpid" ]; then
     expect "a root-owned live pid refuses (kill -0 would say EPERM)" 1 "$(run)"
     rm -f "$PIDF"
 fi
+note "--- upgrade versus uninstall ---"
+# Runs a script on stdin as the child of a process whose command line reads like brew's
+# ("…/Homebrew/brew.rb <command> …"), which is what both scripts look for.
+under_brew() { # command, script, env...
+    cmd=$1; script=$2; shift 2
+    env "$@" perl -e '$0 = "/opt/homebrew/Library/Homebrew/vendor/portable-ruby/bin/ruby /opt/homebrew/Library/Homebrew/brew.rb $ARGV[0] --cask anyway-connect"; open(STDIN, "<", $ARGV[1]) or die; system("/bin/sh", "-s"); exit($? >> 8)' "$cmd" "$script" >"$WORK/stdout" 2>"$WORK/stderr"
+    echo $?
+}
+sleep 60 & live=$!
+echo "$live" > "$PIDF"
+expect "upgrade with a tunnel up: the guard lets it through" 0 "$(under_brew upgrade "$GUARD" ANYWAY_GUARD_PID_FILE="$PIDF" ANYWAY_GUARD_FLAG_FILE="$FLAGF")"
+if grep -q "upgrade keeps the privileged helper" "$WORK/stdout"; then ok; else bad "the guard says why it lets an upgrade through: $(cat "$WORK/stdout")"; fi
+expect "reinstall with a tunnel up: let through too" 0 "$(under_brew reinstall "$GUARD" ANYWAY_GUARD_PID_FILE="$PIDF" ANYWAY_GUARD_FLAG_FILE="$FLAGF")"
+expect "uninstall with a tunnel up: still refused" 1 "$(under_brew uninstall "$GUARD" ANYWAY_GUARD_PID_FILE="$PIDF" ANYWAY_GUARD_FLAG_FILE="$FLAGF")"
+kill "$live" 2>/dev/null; wait "$live" 2>/dev/null
+rm -f "$PIDF"
+expect "teardown on upgrade: exits 0" 0 "$(under_brew upgrade "$TEARDOWN" ANYWAY_TEARDOWN_DRY_RUN=1)"
+if grep -q "would run" "$WORK/stdout"; then bad "teardown on upgrade removes nothing: $(cat "$WORK/stdout")"; else ok; fi
+expect "teardown on reinstall: exits 0" 0 "$(under_brew reinstall "$TEARDOWN" ANYWAY_TEARDOWN_DRY_RUN=1)"
+if grep -q "would run" "$WORK/stdout"; then bad "teardown on reinstall removes nothing"; else ok; fi
+expect "teardown on uninstall: exits 0" 0 "$(under_brew uninstall "$TEARDOWN" ANYWAY_TEARDOWN_DRY_RUN=1)"
+for want in "launchctl bootout system/me.kairyu.anywayconnect.privhelper" "rm -f /etc/sudoers.d/anyway-connect" \
+            "rm -rf /usr/local/libexec/anyway-connect" "rm -f /usr/local/sbin/anyway-root-helper.sh"; do
+    if grep -q -- "$want" "$WORK/stdout"; then ok; else bad "teardown on uninstall runs '$want': $(cat "$WORK/stdout")"; fi
+done
 rm -rf "$WORK"
 printf '%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

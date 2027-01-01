@@ -156,6 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         resolveWrapperPaths()
         // After the single-instance block, so a redundant launch that exits never
         // starts an updater. Builds that don't update create no Sparkle controller.
+        UserNotifier.shared.start()
         updater = AppUpdater(isBusy: { [weak self] in self?.busy ?? false })
         supportRefresh = SupportFileRefresh.Coordinator(
             build: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "",
@@ -1943,8 +1944,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func notify(_ text: String) {
-        let n = NSUserNotification(); n.title = "AnywayConnect"; n.informativeText = text
-        NSUserNotificationCenter.default.deliver(n)
+        guard ConfigStore.shared.config.general.notificationsEnabled else { return }
+        UserNotifier.shared.post(text)
     }
 }
 

@@ -229,14 +229,15 @@ status row of its own.
 
 | Row | Notes |
 | --- | --- |
-| Start up | "Launch AnywayConnect at login". Reads and writes `SMAppService.mainApp` directly rather than storing a bool, so it cannot disagree with the system. Awaiting approval counts as on, and says so in the tooltip. |
+| Start up | "Open at login", with **Open Login Items…** (General > Login Items & Extensions) at the row's right. Reads and writes `SMAppService.mainApp` directly rather than storing a bool, so it cannot disagree with the system. Awaiting approval counts as on, and says so in the tooltip. |
+| Notifications | "Show notifications" (`general.notificationsEnabled`, on by default; off, the app posts no banners), with **Open Notifications…** (Notifications > AnywayConnect). Banners go through `UNUserNotificationCenter`, which asks once on the first one. |
 | Updates | "Check for updates automatically", on by default. It is Sparkle's own setting, kept in the app's defaults rather than the config file. **Check Now** beside it checks at once, like the menu's Check for Updates…, and is greyed out while a check is already running. In a build that does not update, the checkbox is disabled and Check Now is absent. See [In-app updates](#in-app-updates). |
 | Active profile | |
 | Menu bar | "Show endpoint name in the menu bar" — the same value the menu's toggle writes. "Show public IP in the menu", on by default. The "?" button beside it opens a popover (same text as its tooltip) saying it asks Cloudflare (1.1.1.1); see [Public IP](#public-ip). |
 | Auto-reconnect | Enable, plus max retries and delay in seconds. |
 | openconnect binary | Blank means automatic; the placeholder (and the tooltip) shows the path found, "Automatic: /opt/homebrew/bin/openconnect". |
 | Authorization / Method | Which privileged backend to use. The **?** beside it explains the selected method and says which path connects will take. The daemon option is disabled in a build that has no Developer ID. |
-| Privileged helper | A two-step status: is it installed, and has macOS been told to allow it. Install / Remove, plus **Open Login Items…** When all is well the installed protocol version follows the word in small grey type ("Installed  v4"). When something needs doing, one small line under the row says what is required, what is installed and why: "Protocol: required v4 · installed v4, older build", "… installed v3, older version", "… · support files changed", "… installed none", "… unknown until approved", "… no reply from daemon" (orange for a fault, grey for a next step). For the root helper it says what Update, Repair or Install will do. With nothing to say the line is collapsed, so no empty row is left under the helper; when it appears the window grows by that line. The full detail is the status's tooltip in every state. |
+| Privileged helper | A two-step status: is it installed, and has macOS been told to allow it. Install / Remove, plus **Open Login Items…** on the Authorization row (General > Login Items & Extensions) When all is well the installed protocol version follows the word in small grey type ("Installed  v4"). When something needs doing, one small line under the row says what is required, what is installed and why: "Protocol: required v4 · installed v4, older build", "… installed v3, older version", "… · support files changed", "… installed none", "… unknown until approved", "… no reply from daemon" (orange for a fault, grey for a next step). For the root helper it says what Update, Repair or Install will do. With nothing to say the line is collapsed, so no empty row is left under the helper; when it appears the window grows by that line. The full detail is the status's tooltip in every state. |
 
 The helper status is deliberately two lights rather than one, because
 registration and approval fail independently and the remedies differ. "Open
@@ -2052,8 +2053,8 @@ asked about. Re-registering an outdated daemon waits until the tunnel is down: t
 app defers the prompt while connected and asks again on the first poll that finds it
 disconnected and idle. Only release builds ask. The check runs after any in-place
 replacement, not only a Sparkle update, because a copied-over app leaves the files
-just as stale; after `brew upgrade` the cask's uninstall stanza has already removed
-them, so nothing is stale and nothing is asked.
+just as stale; after `brew upgrade` (which since 1.1.3 keeps the files) it asks as
+after a Sparkle update.
 
 When a connect is refused because the files are stale (Include mode on files that
 predate it), the app asks there and then, whatever the build and whether the launch
@@ -2513,9 +2514,19 @@ path; CSD token extraction may not work" to stderr and the connect fails for a r
 the user never sees. It is a leaf formula with no dependencies of its own, so declaring
 it is cheap insurance on the one code path that needs it.
 
-The `uninstall` stanza unregisters the launchd daemon and deletes the root-owned
-files the sudo backend may have installed — `/etc/sudoers.d/anyway-connect`,
-`/usr/local/sbin/anyway-root-helper.sh`, `/usr/local/libexec/anyway-connect`. Moving
+On `brew uninstall`, the `uninstall` stanza unregisters the launchd daemon and deletes
+the root-owned files the app installed: `/etc/sudoers.d/anyway-connect`,
+`/usr/local/sbin/anyway-root-helper.sh`, `/usr/local/libexec/anyway-connect`. That is
+`scripts/cask-uninstall-teardown.sh`, inlined as the stanza's `script:`, rather than
+brew's `launchctl:` and `delete:` directives, because those also run on `brew upgrade`
+and `brew reinstall`. The script keeps everything on those: an upgrade replaces only
+the bundle, as a Sparkle update does, and the new version's first launch offers to
+refresh files that changed. So an upgrade needs no disconnect and no reinstall of the
+helper afterwards. brew tells scripts nothing about the command it is running; both
+scripts read it from their ancestors' command lines, brew running every command as
+`…/Homebrew/brew.rb <command>`. A brew that ran differently would read as an uninstall,
+which is the old, guarded behaviour. The script asks `sudo` itself, on uninstall only:
+brew's `sudo: true` would ask for a password before every upgrade too. Moving
 the app to the Trash would leave a registered root daemon and a passwordless sudo
 rule behind, which is the sort of residue an uninstaller exists to prevent. `zap`
 additionally takes `~/.config/anyway-connect`, the preferences domain,
@@ -2536,9 +2547,8 @@ follows GitHub's Latest release, so it reports the previous version until a new
 release's approval promotes it.
 
 ### Why uninstalling is guarded
-
-That same `uninstall` stanza is dangerous while a tunnel is up, and `brew upgrade`
-runs it — so a routine version bump was enough to trigger it, with no warning.
+An uninstall is dangerous while a tunnel is up. Until 1.1.3, `brew upgrade` ran the
+same teardown, so a routine version bump was enough to trigger it, with no warning.
 
 `/usr/local/libexec/anyway-connect` holds `route-wrapper.sh`, `vpnc-script` and the
 DNS forwarder `anyway-dnsroute`. The
@@ -2546,12 +2556,12 @@ wrapper is what openconnect was given as `--script`, and openconnect runs it at
 disconnect to put the routing table and the resolvers back. Delete it from under a
 live tunnel and there is nothing left to undo what the tunnel did: the routes and the
 scoped resolvers outlive the interface they point at, and the machine loses the network
-in a way that waiting does not fix. The daemon is unregistered by the `launchctl:`
-directive in the same stanza, one step earlier.
+in a way that waiting does not fix. The teardown unregisters the daemon before deleting anything.
 
 So the `early_script` refuses: brew feeds the guard to `/bin/sh -s`, and its non-zero
-exit stops `brew uninstall`, and the uninstall half of `brew upgrade` and
-`brew reinstall`, before anything is unregistered or deleted. It reads
+exit stops `brew uninstall` before anything is unregistered or deleted. An upgrade or
+reinstall, which removes nothing privileged, is let through at once, with a line
+saying so. It reads
 `/var/run/anyway-connect.pid` and also runs
 `pgrep -f -- --pid-file=/var/run/anyway-connect.pid`, because a live openconnect whose
 pid file was already removed is a tunnel the pid file alone would miss. A pid is alive

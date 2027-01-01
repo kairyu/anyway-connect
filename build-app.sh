@@ -243,7 +243,7 @@ echo "  compiling $BIN"
 # the icon generator do not.
 /usr/bin/swiftc -O \
     -target "$TARGET" \
-    -framework AppKit -framework Foundation -framework ServiceManagement \
+    -framework AppKit -framework Foundation -framework ServiceManagement -framework UserNotifications \
     -framework SystemConfiguration -framework Security \
     -F "$SPARKLE_TREE" -framework Sparkle \
     -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
@@ -266,6 +266,7 @@ echo "  compiling $BIN"
     "$SRC_DIR/AppIcon.swift" \
     "$SRC_DIR/PublicIP.swift" \
     "$SRC_DIR/Updater.swift" \
+    "$SRC_DIR/UserNotifier.swift" \
     "$SRC_DIR/SupportFileIdentity.swift" \
     "$SRC_DIR/SupportFileRefresh.swift" \
     "$SRC_DIR/MCPWire.swift" \

@@ -228,6 +228,9 @@ struct GeneralSettings: Codable {
     /// Let AI assistants query and control the app through the bundled MCP helper.
     /// Off by default; off means the app creates no socket at all.
     var mcpEnabled: Bool = false
+    /// The app's banners (connecting, connected, failures). On by default; macOS's own
+    /// setting for the app still applies on top.
+    var notificationsEnabled: Bool = true
 
     init() {}
     init(from d: Decoder) throws {
@@ -238,6 +241,7 @@ struct GeneralSettings: Codable {
         menubar = try c.decodeIfPresent(MenubarSettings.self, forKey: .menubar) ?? MenubarSettings()
         autoReconnect = try c.decodeIfPresent(AutoReconnect.self, forKey: .autoReconnect) ?? AutoReconnect()
         mcpEnabled = try c.decodeIfPresent(Bool.self, forKey: .mcpEnabled) ?? false
+        notificationsEnabled = try c.decodeIfPresent(Bool.self, forKey: .notificationsEnabled) ?? true
     }
 }
 

@@ -392,6 +392,25 @@ do {
         "the menu's failure row: one line, cut at 60 characters")
     eq2(AppDelegate.connectFailedTitle("auth failed\nmore detail"), "Connect failed: auth failed", "only the first line")
 }
+print("== Banners ==")
+// A scratch binary has no bundle identity, which UNUserNotificationCenter traps on: the
+// notifier must only log here, and the app's notify() must be safe to call.
+check(!UserNotifier.available, "a harness binary: no notification identity")
+UserNotifier.shared.start()
+UserNotifier.shared.post("harness banner")
+AppDelegate().notify("harness banner through the app")
+check(true, "posting without a bundle identity doesn't trap")
+func general(_ json: String) -> GeneralSettings? {
+    try? JSONDecoder().decode(AppConfig.self, from: Data(#"{"version":2,"general":\#(json),"profiles":[]}"#.utf8)).general
+}
+eq2(general("{}")?.notificationsEnabled, true, "notifications: on when the config predates the setting")
+eq2(general(#"{"notificationsEnabled":false}"#)?.notificationsEnabled, false, "notifications: off is kept")
+if var g = general("{}") {
+    g.notificationsEnabled = false
+    let round = (try? JSONEncoder().encode(g)).flatMap { try? JSONDecoder().decode(GeneralSettings.self, from: $0) }
+    eq2(round?.notificationsEnabled, false, "notifications: saved and read back")
+}
+check(UserNotifier.self is AnyClass, "the System Settings button's target exists")
 print("== The menu bar icon ==")
 do {
     let idel = AppDelegate()
@@ -698,6 +717,9 @@ check(tab.settings.rules[3].pattern == "git.example" && changes.count == before 
       && lastChange()?.rules[3].pattern == "git.example", "trimmed, stored and reported")
 before = changes.count
 check(!tab.commitPattern("a*b.example", row: 3), "an invalid pattern is refused (with a beep)")
+check(tab.lastRefusal == SplitEntryError.badWildcard.message, "and the reason shows at the field (\(tab.lastRefusal ?? "nothing"))")
+check(!tab.commitPattern("localhost", row: 3), "localhost is refused")
+check(tab.lastRefusal == SplitEntryError.plainName.message, "with the plain-name reason: it always goes direct anyway")
 check(tab.settings.rules[3].pattern == "git.example" && changes.count == before
       && patternCell(3)?.stringValue == "git.example", "and the row keeps what it had")
 tab.addRule()

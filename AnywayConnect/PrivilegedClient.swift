@@ -66,7 +66,7 @@ final class PrivilegedClient {
         // Kept short deliberately. These land in a status label next to a fixed
         // 320pt control column, and the old requiresApproval string was ~339pt
         // wide — long enough to stretch the pane on its own. Where to approve is
-        // the "Open Login Items…" button's job, not this label's.
+        // the Authorization row's "Open Login Items…" button's job, not this label's.
         case .notRegistered:    return "Not installed"
         case .enabled:          return "Installed and enabled"
         case .requiresApproval: return "Waiting for approval"

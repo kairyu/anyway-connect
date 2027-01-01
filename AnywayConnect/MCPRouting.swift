@@ -190,7 +190,7 @@ enum MCPProxyRuleEditor {
             var accepted: [ProxyRule] = []
             for rule in new {
                 let t = MCPRoutingEditor.typed(rule.pattern)
-                if let p = MCPRoutingEditor.entryProblem(t) {
+                if let p = ProxyRules.problem(t)?.message {
                     problems.append("'\(MCPRoutingTools.quoted(rule.pattern))': \(p)")
                 } else {
                     accepted.append(ProxyRule(pattern: t, action: rule.action))

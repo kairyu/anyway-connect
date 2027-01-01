@@ -1996,6 +1996,22 @@ let sAlias = logOK(MCPServer.logResult(type: .helper, base: URL(fileURLWithPath:
 check(sAlias?["source"] as? String == "helper_previous" && sAlias?["session"] as? String == "1"
       && (sAlias?["lines"] as? [String])?.count == 1, "helper_previous reads the helper's session 1")
 resetLogDir()
+print("== Proxy rules: plain names ==")
+for n in ["localhost", "intranet", "*.intranet", ".intranet", "LOCALHOST", "printer-2"] {
+    eq(ProxyRules.problem(n), .plainName, "proxy rule '\(n)': a plain name, always direct anyway")
+}
+eq(ProxyRules.problem("git.corp.example"), nil, "a dotted name is a rule")
+eq(ProxyRules.problem("bad_name.example"), .badName, "a malformed dotted name is still badName")
+eq(ProxyRules.problem("fd00::1"), .ipv6, "IPv6 keeps its own message")
+check(SplitEntryError.plainName.message.contains("always go direct"), "the message says why the rule isn't needed")
+if case .failure(let e) = SplitTunnelRules.parse("intranet") { eq(e, .badName, "routing lists keep badName for a plain name") }
+do {
+    let r = try? MCPProxyRuleEditor.apply(.add([ProxyRule(pattern: "localhost", action: .direct)]), to: base).get()
+    check(r == nil, "add_proxy_rules refuses localhost")
+    if case .failure(let e) = MCPProxyRuleEditor.apply(.add([ProxyRule(pattern: "localhost", action: .direct)]), to: base) {
+        check(e.message.contains("always go direct"), "with the plain-name reason (\(e.message))")
+    }
+}
 print("== check_route ==")
 do {
     eq(argOK(.checkRoute, ["host": "Git.Corp.Example."]), .checkRoute(profile: nil, host: "git.corp.example"),

@@ -381,9 +381,11 @@ final class ProxyTab: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
             patternField(row)?.stringValue = typed
             return true
         }
-        if ProxyRules.problem(typed) != nil {
+        if let problem = ProxyRules.problem(typed) {
             NSSound.beep()
             patternField(row)?.stringValue = settings.rules[row].pattern
+            // The beep alone didn't say why; the reason appears at the field.
+            showRefusal(problem.message, at: row)
             return false
         }
         settings.rules[row].pattern = typed
@@ -582,6 +584,34 @@ final class ProxyTab: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSTe
         return cell
     }
 
+    private var refusalPopover: NSPopover?
+    /// A refused pattern's reason, in a popover at the row's pattern field.
+    private func showRefusal(_ message: String, at row: Int) {
+        refusalPopover?.close()
+        guard let field = patternField(row) else { return }
+        let text = NSTextField(wrappingLabelWithString: message)
+        text.preferredMaxLayoutWidth = 280
+        let vc = NSViewController()
+        let box = NSView()
+        text.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(text)
+        NSLayoutConstraint.activate([
+            text.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 12),
+            text.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -12),
+            text.topAnchor.constraint(equalTo: box.topAnchor, constant: 10),
+            text.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -10),
+            text.widthAnchor.constraint(lessThanOrEqualToConstant: 280),
+        ])
+        vc.view = box
+        let p = NSPopover()
+        p.behavior = .transient
+        p.contentViewController = vc
+        p.show(relativeTo: field.bounds, of: field, preferredEdge: .maxY)
+        refusalPopover = p
+        lastRefusal = message
+    }
+    /// The last reason shown, for the harness.
+    private(set) var lastRefusal: String?
     private func patternField(_ row: Int) -> NSTextField? {
         guard row < ruleTable.numberOfRows,
               let c = ruleTable.tableColumns.firstIndex(where: { $0.identifier.rawValue == "pattern" }) else { return nil }

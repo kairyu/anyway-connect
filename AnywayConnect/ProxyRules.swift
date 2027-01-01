@@ -55,8 +55,21 @@ enum ProxyRules {
 
     /// Why a pattern can't be used, or nil when it is valid.
     static func problem(_ pattern: String) -> SplitEntryError? {
-        if case .failure(let e) = SplitTunnelRules.parse(typed(pattern)) { return e }
+        let t = typed(pattern)
+        if case .failure(let e) = SplitTunnelRules.parse(t) {
+            // The proxy sends these direct before reading any rule (decide()), so the
+            // useful thing to say is that, not that the name is malformed.
+            return isPlainName(t) ? .plainName : e
+        }
         return nil
+    }
+    /// One label, with or without a wildcard prefix: "intranet", "*.intranet", "localhost".
+    static func isPlainName(_ t: String) -> Bool {
+        var n = t.lowercased()
+        if n.hasPrefix("*.") { n.removeFirst(2) } else if n.hasPrefix(".") { n.removeFirst() }
+        if n.hasSuffix(".") { n.removeLast() }
+        guard !n.isEmpty, !n.contains("."), !n.contains("/"), !n.contains(":") else { return false }
+        return n.unicodeScalars.allSatisfy { ("a"..."z").contains($0) || ("0"..."9").contains($0) || $0 == "-" }
     }
 
     /// The rules a profile saved before the rules existed starts with, so the proxy

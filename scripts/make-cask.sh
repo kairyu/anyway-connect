@@ -38,14 +38,20 @@ else
     URL='https://github.com/kairyu/anyway-connect/releases/download/v#{version}/AnywayConnect-v#{version}.zip'
 fi
 
-GUARD_FILE="$(cd "$(dirname "$0")" && pwd)/cask-uninstall-guard.sh"
-[ -r "$GUARD_FILE" ] || { echo "make-cask.sh: missing $GUARD_FILE" >&2; exit 1; }
+HERE="$(cd "$(dirname "$0")" && pwd)"
+GUARD_FILE="$HERE/cask-uninstall-guard.sh"
+TEARDOWN_FILE="$HERE/cask-uninstall-teardown.sh"
+for f in "$GUARD_FILE" "$TEARDOWN_FILE"; do
+    [ -r "$f" ] || { echo "make-cask.sh: missing $f" >&2; exit 1; }
+done
 # The guard goes in as a Ruby heredoc, indented to sit inside the stanza (<<~ strips the
 # indent again), its comment lines dropped. \`brew style\` rejects quoting the delimiter,
 # so Ruby would act on \`#{\`, \`#\$\`, \`#@\` and backslashes in it: refuse a guard with either, and one
 # with a line that would end the heredoc early.
-if grep -q '^ *GUARD *$' "$GUARD_FILE"; then echo "make-cask.sh: guard contains a GUARD line" >&2; exit 1; fi
-if grep -v '^ *#' "$GUARD_FILE" | grep -q -e '#[{$@]' -e '\\'; then
+if grep -qE '^ *(GUARD|TEARDOWN) *$' "$GUARD_FILE" "$TEARDOWN_FILE"; then
+    echo "make-cask.sh: a script contains a heredoc terminator line" >&2; exit 1
+fi
+if cat "$GUARD_FILE" "$TEARDOWN_FILE" | grep -v '^ *#' | grep -q -e '#[{$@]' -e '\\'; then
     echo "make-cask.sh: guard code contains #{, #$, #@ or a backslash, which the cask's heredoc would interpret" >&2; exit 1
 fi
 render() {
@@ -125,13 +131,18 @@ cask "anyway-connect" do
               # would show the refusal twice.
               print_stderr: false,
             },
-            launchctl:    "me.kairyu.anywayconnect.privhelper",
             quit:         "me.kairyu.anywayconnect",
-            delete:       [
-              "/etc/sudoers.d/anyway-connect",
-              "/usr/local/libexec/anyway-connect",
-              "/usr/local/sbin/anyway-root-helper.sh",
-            ]
+            # The daemon's job, the sudo rule, the root helper and the support files,
+            # removed on uninstall only: an upgrade or reinstall keeps them, as a
+            # Sparkle update does (scripts/cask-uninstall-teardown.sh). It asks sudo itself,
+            # on uninstall only, so an upgrade needs no password.
+            script:       {
+              executable: "/bin/sh",
+              args:       ["-s"],
+              input:      <<~TEARDOWN,
+@@TEARDOWN@@
+              TEARDOWN
+            }
 
   zap trash: [
     "~/.config/anyway-connect",
@@ -152,7 +163,11 @@ cask "anyway-connect" do
 end
 CASK
 }
-render | awk -v f="$GUARD_FILE" '
+render | awk -v f="$GUARD_FILE" -v t="$TEARDOWN_FILE" '
+    $0 == "@@TEARDOWN@@" {
+        while ((getline l < t) > 0) if (l !~ /^ *#/ && l != "") print "                " l
+        next
+    }
     $0 == "@@GUARD@@" {
         # Its code only: the comments stay in the source file. The guard has no
         # heredoc lines starting with #, so dropping every # line is safe.

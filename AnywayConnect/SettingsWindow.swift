@@ -557,6 +557,18 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
     /// than AppUpdater, so a harness can show this pane without starting Sparkle.
     var updater: UpdaterControlling?
     private var autoReconnect: NSButton!
+    private var showNotifications: NSButton!
+    private(set) var notificationSettingsButton: NSButton!
+    private(set) var loginItemSettingsButton: NSButton!
+    /// Each button is named after the System Settings page it opens, in one pattern.
+    static let loginItemsTitle = "Open Login Items…"
+    static let notificationsTitle = "Open Notifications…"
+    static let loginItemPageTip = "Opens System Settings > General > Login Items & Extensions, "
+        + "where AnywayConnect's Open at Login entry is"
+    static let notificationsPageTip = "Opens System Settings > Notifications > AnywayConnect, "
+        + "for banner style, sound and the lock screen"
+    static let backgroundItemPageTip = "Opens System Settings > General > Login Items & Extensions, "
+        + "where AnywayConnect is allowed in the background"
     private var maxRetries: NSTextField!
     private var retryDelay: NSTextField!
     private(set) var openconnectField: NSTextField!
@@ -611,13 +623,18 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         // which the user can change in System Settings without telling us, so a stored
         // bool would be free to disagree with reality — the same class of bug that had
         // the privileged daemon reporting healthy while macOS had switched it off.
-        launchAtLogin = check("Launch AnywayConnect at login", #selector(toggleLaunchAtLogin))
+        launchAtLogin = check("Open at login", #selector(toggleLaunchAtLogin))
         // Not wired to apply() either: this is Sparkle's own setting, kept in its
         // defaults, and Sparkle's documentation asks apps not to shadow it.
         checkUpdates = check("Check for updates automatically", #selector(toggleAutomaticUpdateChecks))
         // The same action as the menu's Check for Updates…; Sparkle shows the result.
         checkNowButton = button("Check Now", #selector(checkForUpdatesNow))
         autoReconnect = check("Reconnect automatically if the tunnel drops", #selector(apply))
+        showNotifications = check("Show notifications", #selector(notificationsToggled))
+        showNotifications.toolTip = "Banners when connecting, connected, disconnected and when something fails. "
+            + "macOS's own setting for AnywayConnect also applies."
+        notificationSettingsButton = button(Self.notificationsTitle, #selector(openNotificationSettings))
+        notificationSettingsButton.toolTip = Self.notificationsPageTip
         maxRetries = field(width: 52, id: "maxRetries", delegate: self)
         retryDelay = field(width: 52, id: "retryDelay", delegate: self)
         openconnectField = field(width: kHintWidth, id: "openconnectPath", delegate: self)
@@ -665,10 +682,14 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
 
         helperInstallButton = button("Install", #selector(installHelper))
         helperRemoveButton = button("Remove", #selector(removeHelper))
-        helperApprovalButton = button("Open Login Items…", #selector(openLoginItems))
-        // Apple writes navigation paths with ">" (as in "choose Apple menu >
-        // System Settings"), so follow that rather than inventing a glyph.
-        helperApprovalButton.toolTip = "System Settings > General > Login Items & Extensions"
+        // One button per row that macOS controls, at the row's right edge, named after
+        // the page it opens; the tooltip gives the page's full path. Apple writes navigation paths with ">"
+        // (as in "choose Apple menu > System Settings"), so follow that rather than
+        // inventing a glyph.
+        helperApprovalButton = button(Self.loginItemsTitle, #selector(openLoginItems))
+        helperApprovalButton.toolTip = Self.backgroundItemPageTip
+        loginItemSettingsButton = button(Self.loginItemsTitle, #selector(openLoginItems))
+        loginItemSettingsButton.toolTip = Self.loginItemPageTip
         // The method's explanation and the "Currently:" line sit behind a "?", as the
         // public IP one does, so the pane stays a plain form. The tooltip follows the
         // poll; the popover is composed when it opens.
@@ -699,10 +720,9 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         publicIPRow.alignment = .centerY
         publicIPRow.spacing = 4
         // Centred: the push button is taller than the checkbox.
-        let updatesRow = NSStackView(views: [checkUpdates, checkNowButton])
-        updatesRow.orientation = .horizontal
-        updatesRow.alignment = .centerY
-        updatesRow.spacing = 8
+        let updatesRow = trailingButtonRow(checkUpdates, checkNowButton)
+        let notificationsRow = trailingButtonRow(showNotifications, notificationSettingsButton)
+        let startUpRow = trailingButtonRow(launchAtLogin, loginItemSettingsButton)
         // Centred, like the public IP row: the help button has no text baseline.
         let methodRow = NSStackView(views: [backendPopup, methodHelp])
         methodRow.orientation = .horizontal
@@ -714,7 +734,9 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
             // divider even though it is a system registration rather than a stored
             // preference — the convention is what people look for, and being findable
             // matters more here than the tidiness of that boundary.
-            [formLabel("Start up:"), launchAtLogin],
+            [formLabel("Start up:"), startUpRow],
+            // Next to Start up: both are the app's entries in System Settings.
+            [formLabel("Notifications:"), notificationsRow],
             [formLabel("Updates:"), updatesRow],
             [formLabel("Active profile:"), activeProfilePopup],
             [formLabel("Menu bar:"), showName],
@@ -770,6 +792,25 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         return column([grid], spacing: 14)
     }
 
+    /// A checkbox with a button at the right edge, as the Privileged helper row's buttons:
+    /// the same content width and a spacer that takes the slack. Centred: the push
+    /// button is taller than the checkbox.
+    private func trailingButtonRow(_ check: NSButton, _ button: NSButton) -> NSStackView {
+        let spacer = NSView()
+        spacer.translatesAutoresizingMaskIntoConstraints = false
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        // The checkbox keeps its whole title; the spacer gives way instead.
+        check.setContentCompressionResistancePriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let row = NSStackView(views: [check, spacer, button])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.widthAnchor.constraint(equalToConstant: kHintWidth).isActive = true
+        row.setHuggingPriority(.init(1), for: .horizontal)
+        return row
+    }
     /// light + text + right-aligned buttons, pinned to the content width so the
     /// two rows align with each other and with the fields above them.
     private func statusRow(_ light: NSImageView, _ text: NSTextField,
@@ -815,6 +856,14 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         + "and shows both addresses. "
         + "Turned off, the app makes no requests."
 
+    @objc private func openNotificationSettings() { UserNotifier.openSystemSettings() }
+    /// Saved as every other checkbox is; switching it on also posts one banner, so the
+    /// user sees at once whether macOS shows them (and is asked, the first time).
+    @objc private func notificationsToggled() {
+        apply()
+        guard !loading, !isDetached, filled, showNotifications.state == .on else { return }
+        (NSApp.delegate as? AppDelegate)?.notify("Notifications are on.")
+    }
     @objc private func showPublicIPHelp(_ sender: NSButton) {
         showHelp(Self.publicIPExplanation, from: sender, store: &publicIPPopover)
     }
@@ -1325,8 +1374,8 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         // grid row, so making the text longer when approval is pending would widen the
         // whole pane and shift the layout every time the status changed.
         launchAtLogin.toolTip = status == .requiresApproval
-            ? "Registered, but macOS is still waiting for you to allow it — "
-              + "use Open Login Items… below"
+            ? "Registered, but macOS is still waiting for you to allow it: "
+              + "use Open Login Items… on this row"
             : "System Settings > General > Login Items & Extensions"
     }
 
@@ -1369,7 +1418,8 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
     override var focusChain: [NSView] {
         // Order follows the visible layout, so tabbing goes down the pane rather than
         // jumping about — which is why launchAtLogin leads now that it is the top row.
-        [launchAtLogin, checkUpdates, activeProfilePopup, showName, showPublicIP, autoReconnect,
+        [launchAtLogin, loginItemSettingsButton, showNotifications, notificationSettingsButton,
+         checkUpdates, activeProfilePopup, showName, showPublicIP, autoReconnect,
          maxRetries, retryDelay, openconnectField]
     }
 
@@ -1473,6 +1523,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
         showName.state = c.general.menubar.showEndpointName ? .on : .off
         showPublicIP.state = c.general.menubar.showPublicIP ? .on : .off
         autoReconnect.state = c.general.autoReconnect.enabled ? .on : .off
+        showNotifications.state = c.general.notificationsEnabled ? .on : .off
         maxRetries.stringValue = String(c.general.autoReconnect.maxRetries)
         retryDelay.stringValue = String(c.general.autoReconnect.retryDelaySeconds)
         openconnectField.stringValue = c.general.openconnectPath
@@ -1497,6 +1548,7 @@ final class GeneralPane: SettingsPane, NSTextFieldDelegate {
             c.general.menubar.showEndpointName = (showName.state == .on)
             c.general.menubar.showPublicIP = (showPublicIP.state == .on)
             c.general.autoReconnect.enabled = (autoReconnect.state == .on)
+            c.general.notificationsEnabled = (showNotifications.state == .on)
             c.general.autoReconnect.maxRetries = Int(maxRetries.stringValue) ?? 5
             c.general.autoReconnect.retryDelaySeconds = Int(retryDelay.stringValue) ?? 5
             c.general.openconnectPath = openconnectField.stringValue.trimmingCharacters(in: .whitespaces)

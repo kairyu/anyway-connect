@@ -34,6 +34,8 @@ enum SplitEntry: Equatable {
 
 enum SplitEntryError: Error, Equatable {
     case empty, ipv6, badCIDR, badWildcard, badName, tooLong, nonASCII
+    /// Proxy rules only (ProxyRules.problem): a name without a dot, or localhost.
+    case plainName
 
     /// Shown under the entry field in Settings.
     var message: String {
@@ -52,6 +54,8 @@ enum SplitEntryError: Error, Equatable {
             return "Too long: a domain is at most 253 characters and each label at most 63."
         case .nonASCII:
             return "Use the xn-- (punycode) form for international domain names."
+        case .plainName:
+            return "Not needed: names without a dot, and localhost, always go direct, before any rule."
         }
     }
 }
